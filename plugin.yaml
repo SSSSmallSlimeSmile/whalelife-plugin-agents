@@ -1,0 +1,6 @@
+id: codex
+name: 无头 Codex
+description: 后台起 codex exec 干一件活，不弹窗口、不模拟键鼠。工具里能读它任意一条线程的问答，也能给一条 uuid 接着聊。
+version: 0.2.1
+apiVersion: "1.0.0"
+depends: [web, tools]

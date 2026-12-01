@@ -1,0 +1,844 @@
+/*! WhaleLife「无头 Codex」插件
+ *
+ * 让 Codex 在后台跑一件事，不弹窗口、不模拟键盘、不截图。
+ * 走 `codex exec`——它本来就是非交互的命令行入口，之前绕的那一大圈
+ * （SetForegroundWindow + SendKeys + 截屏确认）完全是白费。
+ *
+ * 六条实测出来、写死在代码里的坑：
+ * 1. `Start-Process -ArgumentList` 不做引号保护，带空格的 prompt 会被拆成好几个参数。
+ *    这里用 node 的 spawn 传数组，没有这问题。
+ * 2. stdin 必须给（stdio[0] = "ignore"）。不给就一直停在
+ *    「Reading additional input from stdin...」，90 秒都不动 —— 早期那次
+ *    「codex 120 秒没返回」就是这个，不是它慢。
+ * 3. 可执行文件路径带版本号（26.1117 → 26.1120），写死会烂。从 Get-AppxPackage
+ *    拿 InstallLocation，装了新版自动跟上。
+ * 4. `WindowsApps` 目录读不了（列目录被拒），但已知的具体路径能访问。
+ * 5. cwd 必须是独立目录。放在 WhaleLife 仓库里，Codex 会一路往上找到 AGENTS.md，
+ *    把整份内容当指令喂进上下文 —— 上次它直接把那份东西念出来当回答。
+ * 6. `--json` 输出的第一行就是 {"type":"thread.started","thread_id":...}，
+ *    线程 id 从这儿取，不用去翻 sessions 目录。
+ *
+ * 关于「连你 GUI 那个 server」：GUI 起的 app-server 没带 --listen，
+ * 没有端口可连，所以 server_url 现在填了也没东西接。真正管用的是线程共享 ——
+ * 两边读写同一个 ~/.codex/sessions，无头跑完的线程在 GUI 列表里能打开、能接着聊。
+ */
+import type { Context } from "../../core/context.ts";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdir, readFile, writeFile, readdir, rm, stat } from "node:fs/promises";
+import { createWriteStream, existsSync, readdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const DATA = join(HERE, "data");
+const RUNS = join(DATA, "runs");
+
+type Sandbox = "read-only" | "workspace-write";
+
+type Config = {
+  /** codex.exe 路径。留空自动找。 */
+  codex_exe: string;
+  /** 默认沙箱。read-only 只能读，workspace-write 能写。 */
+  default_sandbox: Sandbox;
+  /** 默认工作目录。留空用 data/work。 */
+  default_cwd: string;
+  /** 连一个已开启监听的 app-server。现在 GUI 不开端口，留空即可。 */
+  server_url: string;
+  /** 单次最长跑多少分钟，超时杀掉。 */
+  max_minutes: number;
+  /** 保留最近多少次运行记录，更旧的清掉。 */
+  keep_runs: number;
+  /** 默认模型，留空用 Codex 自己的配置。 */
+  model: string;
+  /** 只读网关通行令牌（两边填同一个）。保存时写到 skill 目录的 token.txt。 */
+  gateway_token: string;
+  /** skill 目录（whalelife-readonly），令牌和 ctl.mjs 都在它下面。 */
+  gateway_skill_dir: string;
+  /** 网关转发的宿主端口。 */
+  gateway_upstream_port: number;
+  /** 给 Codex 子进程注入的代理，例如 http://127.0.0.1:10808。留空不注入。 */
+  proxy: string;
+};
+
+const DEFAULTS: Config = {
+  codex_exe: "",
+  default_sandbox: "read-only",
+  default_cwd: "",
+  server_url: "",
+  max_minutes: 20,
+  keep_runs: 24,
+  model: "",
+  gateway_token: "",
+  gateway_skill_dir: "C:\\Users\\SmallSlimeSmile\\.agents\\skills\\whalelife-readonly",
+  gateway_upstream_port: 9270,
+  proxy: "",
+};
+
+/** 代理地址校验：能解析、scheme 在允许清单里、主机名非空。http:// / http://:1 这类残缺值一律当没填。 */
+const PROXY_SCHEMES = new Set(["http:", "https:", "socks4:", "socks5:", "socks5h:"]);
+function normalizeProxy(raw: any): string {
+  if (typeof raw !== "string") return "";
+  const s = raw.trim();
+  if (!s || /\s/.test(s)) return "";
+  let u: URL;
+  try { u = new URL(s); } catch { return ""; }
+  if (!PROXY_SCHEMES.has(u.protocol)) return "";
+  if (!u.hostname) return "";
+  return s;
+}
+
+function normalize(raw: any): Config {
+  return {
+    codex_exe: typeof raw?.codex_exe === "string" ? raw.codex_exe.trim() : "",
+    default_sandbox: raw?.default_sandbox === "workspace-write" ? "workspace-write" : "read-only",
+    default_cwd: typeof raw?.default_cwd === "string" ? raw.default_cwd.trim() : "",
+    server_url: typeof raw?.server_url === "string" ? raw.server_url.trim() : "",
+    max_minutes: Number(raw?.max_minutes) > 0 ? Math.min(600, Math.floor(Number(raw.max_minutes))) : DEFAULTS.max_minutes,
+    keep_runs: Number(raw?.keep_runs) > 0 ? Math.min(500, Math.floor(Number(raw.keep_runs))) : DEFAULTS.keep_runs,
+    model: typeof raw?.model === "string" ? raw.model.trim() : "",
+    gateway_token: typeof raw?.gateway_token === "string" && /^[A-Za-z0-9_-]{32,}$/.test(raw.gateway_token.trim()) ? raw.gateway_token.trim() : "",
+    gateway_skill_dir: typeof raw?.gateway_skill_dir === "string" && raw.gateway_skill_dir.trim() ? raw.gateway_skill_dir.trim() : DEFAULTS.gateway_skill_dir,
+    gateway_upstream_port: Number(raw?.gateway_upstream_port) >= 1 && Number(raw?.gateway_upstream_port) <= 65535 ? Math.floor(Number(raw.gateway_upstream_port)) : DEFAULTS.gateway_upstream_port,
+    proxy: normalizeProxy(raw?.proxy),
+  };
+}
+
+/** 给 Codex 子进程准备环境变量：NO_COLOR，加可选的代理。只影响这个子进程，不动系统设置。 */
+function buildEnv(c: Config): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" };
+  if (c.proxy) {
+    env.HTTP_PROXY = c.proxy;
+    env.HTTPS_PROXY = c.proxy;
+    env.ALL_PROXY = c.proxy;
+    env.http_proxy = c.proxy;
+    env.https_proxy = c.proxy;
+    env.all_proxy = c.proxy;
+    // 本机地址直连。保留调用方原有的 NO_PROXY（大小写两套都认），只追加、不覆盖。
+    const keep = [...new Set((env.NO_PROXY ?? env.no_proxy ?? "").split(",").map((x) => x.trim()).filter(Boolean))];
+    for (const h of ["127.0.0.1", "localhost", "::1"]) if (!keep.includes(h)) keep.push(h);
+    env.NO_PROXY = keep.join(",");
+    env.no_proxy = env.NO_PROXY;
+  }
+  return env;
+}
+
+/** 把令牌和上游端口写到 skill 目录，ctl.mjs 从那儿读。 */
+async function syncGateway(c: Config) {
+  const dir = join(resolve(c.gateway_skill_dir), "scripts");
+  await mkdir(dir, { recursive: true });
+  if (c.gateway_token) await writeFile(join(dir, "token.txt"), c.gateway_token + "\n", { mode: 0o600 });
+  await writeFile(join(dir, "gateway.json"), JSON.stringify({ upstreamPort: c.gateway_upstream_port, tokenSource: "token.txt" }, null, 2) + "\n", "utf8");
+}
+
+type Run = {
+  id: string;
+  prompt: string;
+  sandbox: Sandbox;
+  cwd: string;
+  started: number;
+  ended?: number;
+  exit?: number | null;
+  thread_id?: string;
+  pid?: number;
+  killed?: boolean;
+  stderr_tail?: string;
+};
+
+const alive = new Map<string, { proc: any; meta: Run }>();
+
+function nowId(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/** 从 Get-AppxPackage 拿安装位置。版本号会变，不能写死。 */
+function findExe(cfg: Config): { path: string; from: string } | null {
+  if (cfg.codex_exe && existsSync(cfg.codex_exe)) return { path: cfg.codex_exe, from: "config" };
+  const ps = spawnSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", "(Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation"],
+    { encoding: "utf8", timeout: 20000, windowsHide: true },
+  );
+  const loc = String(ps.stdout ?? "").trim().split(/\r?\n/).pop()?.trim() ?? "";
+  if (loc) {
+    const exe = join(loc, "app", "resources", "codex.exe");
+    if (existsSync(exe)) return { path: exe, from: "appx" };
+  }
+  return null;
+}
+
+async function readMeta(dir: string): Promise<Run | null> {
+  try {
+    return JSON.parse(await readFile(join(dir, "meta.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+async function writeMeta(dir: string, meta: Run) {
+  await writeFile(join(dir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+}
+
+async function listRuns(): Promise<Run[]> {
+  try {
+    const names = await readdir(RUNS);
+    const out: Run[] = [];
+    for (const n of names) {
+      const m = await readMeta(join(RUNS, n));
+      if (m) out.push(m);
+    }
+    return out.sort((a, b) => b.started - a.started);
+  } catch {
+    return [];
+  }
+}
+
+async function tailFile(path: string, lines: number): Promise<string> {
+  try {
+    const text = await readFile(path, "utf8");
+    const arr = text.split(/\r?\n/).filter((s) => s.trim().length > 0);
+    return arr.slice(-lines).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+/** 从 --json 事件流里挑出可读的句子，别把整段 JSON 丢给人看。 */
+function readableEvents(jsonl: string, limit: number): string[] {
+  const out: string[] = [];
+  for (const line of jsonl.split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s.startsWith("{")) continue;
+    let e: any;
+    try {
+      e = JSON.parse(s);
+    } catch {
+      continue;
+    }
+    const t = e?.type ?? "";
+    if (t === "thread.started") out.push(`线程 ${e.thread_id}`);
+    else if (t === "item.completed") {
+      const it = e.item ?? {};
+      if (it.type === "agent_message" && it.text) out.push(String(it.text).slice(0, 400));
+      else if (it.type === "command_execution") out.push(`$ ${String(it.command ?? "").slice(0, 160)} → exit ${it.exit_code ?? "?"}`);
+      else if (it.type === "file_change") out.push(`改文件 ${(it.paths ?? []).join(", ")}`.slice(0, 200));
+      else if (it.type === "reasoning") out.push(`…${String(it.text ?? "").slice(0, 120)}`);
+    } else if (t === "turn.failed" || t === "error") {
+      out.push(`失败：${String(e?.error?.message ?? e?.message ?? "").slice(0, 300)}`);
+    }
+  }
+  return out.slice(-limit);
+}
+
+async function prune(keep: number) {
+  const runs = await listRuns();
+  for (const r of runs.slice(keep)) {
+    try {
+      await rm(join(RUNS, r.id), { recursive: true, force: true });
+    } catch {
+      /* 删不掉就先留着 */
+    }
+  }
+}
+
+export async function apply(ctx: Context) {
+  let cfg: Config = normalize(null);
+  const reload = async () => {
+    try {
+      cfg = normalize(await ctx.config.read<Partial<Config>>("config.json"));
+    } catch {
+      cfg = normalize(null);
+    }
+  };
+  await reload();
+  await mkdir(RUNS, { recursive: true });
+
+  /** 起一次。立刻返回，不等它跑完 —— 一次生成几十秒到几分钟，等就是超时。 */
+  const start = async (opts: {
+    prompt: string;
+    sandbox?: Sandbox;
+    cwd?: string;
+    resume?: string;
+    model?: string;
+    origin?: string;
+  }): Promise<{ ok: boolean; error?: string; run?: Run }> => {
+    await reload();
+    const found = findExe(cfg);
+    if (!found) return { ok: false, error: "没找到 codex.exe：装没装 Codex？也可以在设置里手填路径" };
+
+    const id = nowId();
+    const dir = join(RUNS, id);
+    await mkdir(dir, { recursive: true });
+
+    const work = opts.cwd?.trim() || cfg.default_cwd || join(DATA, "work");
+    await mkdir(work, { recursive: true });
+    const outFile = join(dir, "events.jsonl");
+    const lastFile = join(dir, "last.txt");
+    const errFile = join(dir, "stderr.log");
+
+    const sandbox = opts.sandbox ?? cfg.default_sandbox;
+    const args = ["exec", "-s", sandbox, "--skip-git-repo-check", "--json", "-o", lastFile];
+    if (cfg.server_url) args.push("--remote", cfg.server_url);
+    const model = opts.model?.trim() || cfg.model;
+    if (model) args.push("-m", model);
+    if (opts.resume) args.push("resume", opts.resume);
+    args.push(opts.prompt);
+
+    const meta: Run = { id, prompt: opts.prompt.slice(0, 300), sandbox, cwd: work, started: Date.now() };
+    await writeMeta(dir, meta);
+
+    let proc: any;
+    try {
+      proc = spawn(found.path, args, {
+        cwd: work,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        detached: true,
+        env: buildEnv(cfg),
+      });
+    } catch (error: any) {
+      return { ok: false, error: `起不来：${error?.message ?? String(error)}` };
+    }
+
+    meta.pid = proc.pid;
+    // 输出落到文件，不留在内存里 —— 一次跑下来事件流几百 KB。
+    const { createWriteStream } = await import("node:fs");
+    const so = createWriteStream(outFile, { flags: "a" });
+    const se = createWriteStream(errFile, { flags: "a" });
+    proc.stdout.on("data", (c: any) => so.write(c));
+    proc.stderr.on("data", (c: any) => se.write(c));
+
+    proc.on("close", async (code: number | null) => {
+      so.end();
+      se.end();
+      meta.ended = Date.now();
+      meta.exit = code;
+      try {
+        const events = await readFile(outFile, "utf8");
+        const m = events.match(/"thread_id":"([0-9a-f-]{36})"/);
+        if (m) meta.thread_id = m[1];
+      } catch {
+        /* 没有就没有 */
+      }
+      meta.stderr_tail = (await tailFile(errFile, 5)).slice(0, 400);
+      await writeMeta(dir, meta);
+      alive.delete(id);
+      ctx.logger.info(`无头 Codex：${id} 结束 exit=${code}`);
+      await prune(cfg.keep_runs);
+    });
+
+    alive.set(id, { proc, meta: meta });
+    ctx.logger.info(`无头 Codex：${id} 起 pid=${proc.pid} sandbox=${sandbox} cwd=${work}`);
+    if (proc.pid) try { proc.unref(); } catch {}
+    return { ok: true, run: meta };
+  };
+
+  const describe = async (meta: Run): Promise<any> => {
+    const dir = join(RUNS, meta.id);
+    const events = await tailFile(join(dir, "events.jsonl"), 4000);
+    const last = (await tailFile(join(dir, "last.txt"), 1)).slice(0, 2000);
+    const living = alive.has(meta.id);
+    const minutes = meta.ended ? (meta.ended - meta.started) / 60000 : (Date.now() - meta.started) / 60000;
+    const over = !meta.ended && minutes > cfg.max_minutes;
+    return {
+      id: meta.id,
+      state: living ? (over ? "超时（可用 codex_stop 停）" : "在跑") : meta.killed ? "已停" : meta.exit === 0 ? "完成" : `失败 exit=${meta.exit}`,
+      thread_id: meta.thread_id ?? (() => {
+        const m = events.match(/"thread_id":"([0-9a-f-]{36})"/);
+        return m ? m[1] : null;
+      })(),
+      sandbox: meta.sandbox,
+      cwd: meta.cwd,
+      minutes: Number(minutes.toFixed(1)),
+      prompt: meta.prompt,
+      answer: last || null,
+      tail: readableEvents(events, 8),
+      stderr: living ? undefined : meta.stderr_tail || undefined,
+    };
+  };
+
+  ctx.tools.register({
+    name: "codex_status",
+    description: "看无头 Codex 的状态：可执行文件找没找到、有哪些任务在跑、最近几次的结果。不带参数就列全部。",
+    schema: {
+      type: "object",
+      properties: { run_id: { type: "string", description: "某一次运行的 id，省略则列最近的" } },
+      required: [],
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      await reload();
+      const found = findExe(cfg);
+      if (args?.run_id) {
+        const meta = await readMeta(join(RUNS, String(args.run_id)));
+        if (!meta) return JSON.stringify({ ok: false, error: `没有这次运行：${args.run_id}` });
+        return JSON.stringify({ ok: true, codex: found ? { path: found.path, from: found.from } : null, run: await describe(meta) });
+      }
+      const runs = await listRuns();
+      const items = await Promise.all(runs.slice(0, 8).map((r) => describe(r)));
+      return JSON.stringify({
+        ok: true,
+        codex: found ? { path: found.path, from: found.from } : null,
+        max_minutes: cfg.max_minutes,
+        running: alive.size,
+        recent: items,
+      });
+    },
+  });
+
+  ctx.tools.register({
+    name: "codex_run",
+    description: "在后台让 Codex 干一件活，立刻返回、不等跑完。有窗口没窗口都行，不模拟键鼠。带上 resume 可接一条已有线程（uuid）。跑完用 codex_status 看结果。",
+    schema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "要它做什么" },
+        sandbox: { type: "string", description: "read-only（只能读，默认）或 workspace-write（能改文件）" },
+        cwd: { type: "string", description: "工作目录，省略用插件默认的 data/work" },
+        resume: { type: "string", description: "接一条已有线程的 uuid" },
+        model: { type: "string", description: "指定模型，省略用 Codex 自己的配置" },
+      },
+      required: ["prompt"],
+    },
+    danger: "ask",
+    run: async (args: any) => {
+      const prompt = String(args?.prompt ?? "").trim();
+      if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
+      const sandbox: Sandbox = args?.sandbox === "workspace-write" ? "workspace-write" : undefined as any;
+      const r = await start({
+        prompt,
+        sandbox,
+        cwd: typeof args?.cwd === "string" ? args.cwd : undefined,
+        resume: typeof args?.resume === "string" ? args.resume.trim() : undefined,
+        model: typeof args?.model === "string" ? args.model : undefined,
+      });
+      if (!r.ok) return JSON.stringify({ ok: false, error: r.error });
+      return JSON.stringify({
+        ok: true,
+        run_id: r.run!.id,
+        pid: r.run!.pid,
+        sandbox: r.run!.sandbox,
+        cwd: r.run!.cwd,
+        note: "已经起在后台了，不会等它跑完。过几十秒用 codex_status 看；它跑完那条 notify 还会叫我一轮。",
+      });
+    },
+  });
+
+  ctx.tools.register({
+    name: "codex_tail",
+    description: "读某一次无头 Codex 运行的事件流尾部（命令、改的文件、最后的回答）。",
+    schema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string", description: "运行 id，省略则取最近一次" },
+        lines: { type: "integer", description: "要看几条，默认 20" },
+      },
+      required: [],
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      const runs = await listRuns();
+      const id = args?.run_id ? String(args.run_id) : runs[0]?.id;
+      if (!id) return JSON.stringify({ ok: false, error: "还没有任何一次运行" });
+      const dir = join(RUNS, id);
+      if (!existsSync(dir)) return JSON.stringify({ ok: false, error: `没有这次运行：${id}` });
+      const n = Number(args?.lines) > 0 ? Math.min(200, Math.floor(Number(args.lines))) : 20;
+      const events = await tailFile(join(dir, "events.jsonl"), 4000);
+      const last = await tailFile(join(dir, "last.txt"), 1);
+      return JSON.stringify({
+        ok: true,
+        run_id: id,
+        answer: last ? last.slice(0, 2000) : null,
+        events: readableEvents(events, n),
+      });
+    },
+  });
+
+  /**
+   * 读 Codex 自己的线程记录。GUI 和 codex exec 写的是同一份 sqlite，
+   * 所以 GUI 列表里按来源过滤掉的 exec 线程，这里照样读得到。
+   */
+  const historyFile = (): string | null => {
+    const dir = join(homedir(), ".codex");
+    try {
+      const names = readdirSync(dir).filter((n) => /^thread_history(_\d+)?\.sqlite$/.test(n));
+      if (!names.length) return null;
+      const pick = names
+        .map((n) => ({ n, k: Number((n.match(/_(\d+)\.sqlite$/) || [])[1] ?? 0) }))
+        .sort((a, b) => b.k - a.k)[0];
+      return join(dir, pick.n);
+    } catch {
+      return null;
+    }
+  };
+
+  const openHistory = async (): Promise<{ db?: any; file?: string; error?: string }> => {
+    const file = historyFile();
+    if (!file) return { error: "没找到 ~/.codex/thread_history*.sqlite —— 这台机器上 Codex 还没跑过线程？" };
+    try {
+      const { DatabaseSync } = await import("node:sqlite");
+      return { db: new DatabaseSync(file, { readOnly: true }), file };
+    } catch (error: any) {
+      return { error: `打不开线程库：${error?.message ?? String(error)}` };
+    }
+  };
+
+  /** 一条 item 的正文：agentMessage 是顶层 text，userMessage 在 content[] 里。 */
+  const itemText = (json: string): string => {
+    try {
+      const it = JSON.parse(json);
+      if (typeof it?.text === "string") return it.text;
+      if (Array.isArray(it?.content)) {
+        return it.content
+          .map((c: any) => (typeof c?.text === "string" ? c.text : ""))
+          .filter((x: string) => x)
+          .join("\n");
+      }
+      return "";
+    } catch {
+      return "";
+    }
+  };
+  const stamp = (ms?: number | null): string | null => {
+    if (!ms) return null;
+    const d = new Date(Number(ms));
+    if (Number.isNaN(d.getTime())) return null;
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  };
+
+  const threadTitle = (db: any, threadId: string): string | null => {
+    try {
+      const row = db
+        .prepare(
+          "select item_json from thread_items where thread_id = ? and item_type = 'userMessage' order by rollout_ordinal asc limit 1",
+        )
+        .get(threadId);
+      if (!row) return null;
+      const t = itemText(row.item_json).replace(/\s+/g, " ").trim();
+      return t ? t.slice(0, 80) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const listThreads = async (limit: number) => {
+    const o = await openHistory();
+    if (o.error) return { ok: false, error: o.error };
+    const db = o.db;
+    try {
+      const rows = db
+        .prepare(
+          "select thread_id, count(*) n, max(created_at_ms) last from thread_items group by thread_id order by last desc limit ?",
+        )
+        .all(limit);
+      const items = rows.map((r: any) => ({
+        thread_id: r.thread_id,
+        title: threadTitle(db, r.thread_id),
+        items: Number(r.n),
+        last: stamp(Number(r.last)),
+      }));
+      return { ok: true, db: o.file, count: items.length, threads: items };
+    } catch (error: any) {
+      return { ok: false, error: `查库失败：${error?.message ?? String(error)}` };
+    } finally {
+      try { db.close(); } catch {}
+    }
+  };
+
+  const readThread = async (threadId: string, turns: number, perTurn: number, all: boolean) => {
+    const o = await openHistory();
+    if (o.error) return { ok: false, error: o.error };
+    const db = o.db;
+    try {
+      const ts = db
+        .prepare(
+          "select turn_id, status, started_at, completed_at, duration_ms from thread_turns where thread_id = ? order by rollout_ordinal desc limit ?",
+        )
+        .all(threadId, turns);
+      if (!ts.length) return { ok: false, error: `没有这条线程，或者它还没有轮次：${threadId}` };
+      const q = db.prepare(
+        "select item_type, created_at_ms, item_json from thread_items where thread_id = ? and turn_id = ? and item_type in ('userMessage','agentMessage') order by rollout_ordinal asc",
+      );
+      const rounds: any[] = [];
+      for (const t of ts.reverse()) {
+        const rows = q.all(threadId, t.turn_id);
+        const users: string[] = [];
+        const agents: string[] = [];
+        for (const r of rows) {
+          const text = itemText(r.item_json);
+          if (!text.trim()) continue;
+          if (r.item_type === "userMessage") users.push(text);
+          else agents.push(text);
+        }
+        const clip = (x: string) => x.slice(0, 1200);
+        rounds.push({
+          turn: t.turn_id.slice(0, 8),
+          status: t.status,
+          at: stamp(Number(t.started_at) * 1000),
+          seconds: t.duration_ms ? Math.round(Number(t.duration_ms) / 1000) : null,
+          ask: all ? users.map(clip) : users.slice(0, 1).map(clip),
+          reply: all ? agents.map(clip) : agents.slice(-Math.min(perTurn, agents.length)).map(clip),
+        });
+      }
+      const total = db.prepare("select count(*) c from thread_turns where thread_id = ?").get(threadId);
+      return {
+        ok: true,
+        thread_id: threadId,
+        title: threadTitle(db, threadId),
+        turns_total: Number(total?.c ?? 0),
+        rounds,
+      };
+    } catch (error: any) {
+      return { ok: false, error: `读线程失败：${error?.message ?? String(error)}` };
+    } finally {
+      try { db.close(); } catch {}
+    }
+  };
+
+  ctx.tools.register({
+    name: "codex_read",
+    description:
+      "读 Codex 的线程记录（GUI 里跑的和无头跑的都在同一份库）。不带 thread_id 就列最近的线程；带上就读那条线程最近几轮的问答，不用去翻 GUI。",
+    schema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "线程 uuid；省略则列出最近的线程" },
+        turns: { type: "integer", description: "读最近几轮，默认 3" },
+        per_turn: { type: "integer", description: "每轮最多几条回答，默认 1" },
+        all: { type: "boolean", description: "true 表示该轮所有问答都给，默认只给首条问和末条答" },
+        limit: { type: "integer", description: "列线程时列几条，默认 10" },
+      },
+      required: [],
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      const id = typeof args?.thread_id === "string" ? args.thread_id.trim() : "";
+      if (!id) {
+        const n = Number(args?.limit) > 0 ? Math.min(50, Math.floor(Number(args.limit))) : 10;
+        return JSON.stringify(await listThreads(n));
+      }
+      const turns = Number(args?.turns) > 0 ? Math.min(20, Math.floor(Number(args.turns))) : 3;
+      const perTurn = Number(args?.per_turn) > 0 ? Math.min(20, Math.floor(Number(args.per_turn))) : 1;
+      return JSON.stringify(await readThread(id, turns, perTurn, args?.all === true));
+    },
+  });
+  ctx.tools.register({
+    name: "codex_stop",
+    description: "停掉一次正在跑的无头 Codex。",
+    schema: { type: "object", properties: { run_id: { type: "string", description: "运行 id，省略则停最近一次在跑的" } }, required: [] },
+    danger: "ask",
+    run: async (args: any) => {
+      let id = args?.run_id ? String(args.run_id) : undefined;
+      if (!id) {
+        const running = [...alive.keys()];
+        if (!running.length) return JSON.stringify({ ok: false, error: "现在没有在跑的" });
+        id = running[0];
+      }
+      const rec = alive.get(id);
+      if (!rec) {
+        const meta = await readMeta(join(RUNS, id));
+        if (!meta) return JSON.stringify({ ok: false, error: `没有这次运行：${id}` });
+        // 插件重载后内存里的进程丢了，按 pid 兜一下。
+        if (meta.pid) {
+          const r = spawnSync("taskkill", ["/PID", String(meta.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
+          return JSON.stringify({ ok: r.status === 0, run_id: id, note: "按 pid 停的：" + String(r.stdout ?? "").trim().slice(0, 120) });
+        }
+        return JSON.stringify({ ok: false, error: "这次已经结束了" });
+      }
+      try {
+        rec.proc.kill("SIGTERM");
+      } catch {
+        /* 已经退了 */
+      }
+      rec.meta.killed = true;
+      await writeMeta(join(RUNS, id), rec.meta);
+      return JSON.stringify({ ok: true, run_id: id, note: "已发停止信号" });
+    },
+  });
+
+  ctx.web.api("/plugins/codex/save", async (req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const patch = raw.trim() ? JSON.parse(raw) : {};
+      const merged = normalize({ ...cfg, ...patch });
+      await ctx.config.save("config.json", merged);
+      cfg = merged;
+      await syncGateway(merged);
+      return reply(200, { ok: true, ...merged });
+    } catch (error: any) {
+      return reply(400, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/codex/gateway", async (req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const action = String((raw.trim() ? JSON.parse(raw) : {}).action ?? "status");
+      if (!["start", "stop", "status"].includes(action)) return reply(400, { ok: false, error: "action 只能是 start / stop / status" });
+      const script = join(cfg.gateway_skill_dir, "scripts", "ctl.mjs");
+      if (!existsSync(script)) return reply(400, { ok: false, error: "没找到 ctl.mjs：" + script });
+      const r = spawnSync(process.execPath, [script, action], {
+        encoding: "utf8",
+        timeout: 30000,
+        windowsHide: true,
+        env: { ...process.env, WHALE_UPSTREAM_PORT: String(cfg.gateway_upstream_port) },
+      });
+      const text = String(r.stdout ?? "").trim();
+      const line = text.split(/\r?\n/).filter(Boolean).pop() ?? "";
+      let parsed: any = null;
+      try { parsed = JSON.parse(line); } catch { parsed = null; }
+      if (!parsed) return reply(502, { ok: false, error: (String(r.stderr ?? "") || text || "ctl 没有输出").slice(0, 400) });
+      return reply(200, { ok: true, status: parsed.status ?? 0, note: parsed.already ? "本来就在跑" : action === "stop" ? "已停" : "", raw: parsed });
+    } catch (error: any) {
+      return reply(500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/codex/runs", async (_req: any, res: any) => {
+    const runs = await listRuns();
+    const items = await Promise.all(runs.slice(0, 12).map((r) => describe(r)));
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify({ ok: true, running: alive.size, items }));
+  });
+
+  ctx.web.page(
+    "/plugins/codex/",
+    async (_req: any, res: any) => {
+      await reload();
+      const found = findExe(cfg);
+      const esc = (s: string) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>无头 Codex</title><link rel="stylesheet" href="/ui/styles.css"></head><body>
+<div class="panel">
+<div class="panel-header">
+  <div class="tabs" id="tabs">
+    <button class="tab active" data-pg="run">运行</button>
+    <button class="tab" data-pg="setup">设置</button>
+  </div>
+  <span id="msg"></span>
+</div>
+<div class="panel-body">
+<section class="pg" id="pg-run">
+  <fieldset><legend>怎么用</legend>
+    <p class="hint">这条插件让 Codex 在后台干活：不弹窗口、不抢焦点、不模拟键盘。跑出来的线程在 Codex 应用里也能打开，接着聊。</p>
+    <p class="hint">可执行文件：${found ? `<code>${esc(found.path)}</code>（${found.from === "appx" ? "自动找到" : "手填的"}）` : `<b style="color:#c00">没找到</b>，去「设置」页填路径`}</p>
+  </fieldset>
+  <fieldset><legend>最近几次</legend>
+    <div id="runs" class="hint">读取中…</div>
+  </fieldset>
+</section>
+<section class="pg" id="pg-setup" hidden>
+  <fieldset><legend>可执行文件</legend>
+    <label for="exe">codex.exe 路径</label>
+    <input id="exe" type="text" value="${esc(cfg.codex_exe)}" placeholder="留空自动从 Get-AppxPackage 找">
+    <p class="hint">留空就每次按已安装的包去取，Codex 升级换了版本号也能跟上。</p>
+  </fieldset>
+  <fieldset><legend>默认值</legend>
+    <div class="row">
+      <div><label for="sandbox">默认沙箱</label>
+        <select id="sandbox"><option value="read-only" ${cfg.default_sandbox === "read-only" ? "selected" : ""}>read-only（只能读）</option>
+        <option value="workspace-write" ${cfg.default_sandbox === "workspace-write" ? "selected" : ""}>workspace-write（能改文件）</option></select>
+      </div>
+      <div><label for="maxmin">单次最长（分钟）</label><input id="maxmin" type="number" min="1" max="600" value="${cfg.max_minutes}"></div>
+    </div>
+    <label for="cwd">默认工作目录</label>
+    <input id="cwd" type="text" value="${esc(cfg.default_cwd)}" placeholder="留空用 data/work">
+    <p class="hint">别指到有 AGENTS.md 的仓库根上——Codex 会往上找到它，把整份内容当指令读进去。</p>
+    <label for="model">默认模型</label>
+    <input id="model" type="text" value="${esc(cfg.model)}" placeholder="留空用 Codex 自己的配置">
+    <label for="proxy">代理</label>
+    <input id="proxy" type="text" value="${esc(cfg.proxy)}" placeholder="例如 http://127.0.0.1:10808，留空不注入">
+    <p class="hint">只注入给 Codex 这个子进程，不动系统代理。填了会给它设 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY，本机地址走直连。</p>
+  </fieldset>
+  <fieldset><legend>连已有 app-server</legend>
+    <label for="server">server 地址</label>
+    <input id="server" type="text" value="${esc(cfg.server_url)}" placeholder="留空 = 自己起进程">
+    <p class="hint">Codex 应用启动的 app-server 没开 --listen，所以现在填了也连不上。真要连，得先自己起一个带 <code>--listen ws://…</code> 的。不管连不连，线程都在同一个 ~/.codex/sessions 里，两边都看得到。</p>
+  </fieldset>
+  <fieldset><legend>只读网关（给别的 agent 用）</legend>
+    <p class="hint">只开四条只读接口：状态、日志、会话列表、单个会话的上下文。固定在 127.0.0.1:9273，不对外网。</p>
+    <label for="gtoken">通行令牌（两边填同一个）</label>
+    <div class="row">
+      <div><input id="gtoken" type="text" value="${esc(cfg.gateway_token)}" placeholder="至少 32 位，字母数字-_"></div>
+      <div><button id="ggen" type="button">生成一个</button></div>
+    </div>
+    <p class="hint">保存时会写到 skill 目录的 <code>token.txt</code>：${esc(cfg.gateway_skill_dir)}。Codex 那边读同一个文件，所以这里改一次，两边就一致。</p>
+    <div class="row">
+      <div><label for="gport">上游端口</label><input id="gport" type="number" min="1" max="65535" value="${cfg.gateway_upstream_port}"></div>
+      <div><label>网关</label><button id="gstart" type="button">启动</button> <button id="gstop" type="button">停止</button></div>
+    </div>
+    <p class="hint" id="gstat">网关状态：读取中…</p>
+  </fieldset>
+  <fieldset><legend>记录</legend>
+    <label for="keep">保留最近几次</label><input id="keep" type="number" min="1" max="500" value="${cfg.keep_runs}">
+  </fieldset>
+  <button id="save">保存</button>
+</div>
+</div>
+<script>
+const $=(id)=>document.getElementById(id);
+const msg=(t,c)=>{const el=$("msg");el.textContent=t;el.style.color=c||"#0a6";setTimeout(()=>{if(el.textContent===t)el.textContent=""},3000);};
+document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("active",x===b));
+  document.querySelectorAll(".pg").forEach(s=>s.hidden=(s.id!=="pg-"+b.dataset.pg));
+});
+$("save").onclick=async()=>{
+  const body={codex_exe:$("exe").value,default_sandbox:$("sandbox").value,default_cwd:$("cwd").value,
+    server_url:$("server").value,max_minutes:Number($("maxmin").value),keep_runs:Number($("keep").value),model:$("model").value,
+    gateway_token:$("gtoken").value,gateway_upstream_port:Number($("gport").value),proxy:$("proxy").value};
+  $("save").disabled=true;
+  try{
+    const r=await fetch("/plugins/codex/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const j=await r.json();
+    j.ok?msg("已保存"):msg("保存失败："+(j.error||"未知"),"#c00");
+  }catch(e){msg("保存失败："+e,"#c00");}
+  finally{$("save").disabled=false;}
+};
+async function gw(action){
+  const el=$("gstat");el.textContent="网关状态：处理中…";
+  try{
+    const r=await fetch("/plugins/codex/gateway",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
+    const j=await r.json();
+    el.textContent=j.ok?("网关状态："+(j.status===200?"在听":"未通")+(j.note?" · "+j.note:"")):("网关状态：失败 · "+(j.error||"未知"));
+  }catch(e){el.textContent="网关状态：失败 · "+e;}
+}
+$("gstart").onclick=()=>gw("start");
+$("gstop").onclick=()=>gw("stop");
+$("ggen").onclick=()=>{const a=new Uint8Array(32);crypto.getRandomValues(a);$("gtoken").value=Array.from(a,x=>("0"+x.toString(16)).slice(-2)).join("");};
+fetch("/plugins/codex/gateway",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"status"})}).then(r=>r.json()).then(j=>{const el=$("gstat");if(el)el.textContent=j.ok?("网关状态："+(j.status===200?"在听":"未通")):("网关状态：失败 · "+(j.error||"未知"));}).catch(()=>{});
+(async()=>{
+  try{
+    const r=await fetch("/plugins/codex/runs",{cache:"no-store"});
+    const j=await r.json();
+    const box=$("runs");
+    if(!j.ok){box.textContent="读取失败";return;}
+    if(!j.items.length){box.textContent="还没有跑过。";return;}
+    box.innerHTML=j.items.map(x=>
+      "<div style=\\"border-bottom:1px solid #eee;padding:8px 0\\"><b>"+x.id+"</b> · "+x.state+
+      " · "+x.minutes+" 分钟"+(x.thread_id?" · 线程 "+x.thread_id.slice(0,8):"")+
+      "<div style=\\"color:#666;margin-top:4px\\">"+x.prompt.replace(/</g,"&lt;").slice(0,120)+"</div>"+
+      (x.answer?"<div style=\\"margin-top:4px\\">"+x.answer.replace(/</g,"&lt;").slice(0,300)+"</div>":"")+
+      "</div>").join("");
+  }catch(e){$("runs").textContent="读取失败："+e;}
+})();
+</script></body></html>`);
+    },
+    { title: "无头 Codex", settings: true, navigation: true },
+  );
+}
