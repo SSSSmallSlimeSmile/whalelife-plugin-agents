@@ -31,6 +31,9 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { marvisAsk, marvisStatus, normalizeMarvis, MARVIS_DEFAULTS } from "./marvis.ts";
 import type { MarvisConfig } from "./marvis.ts";
+import { workbuddyStatus, workbuddyProbe, workbuddyLoginScript, workbuddyOpenLogin, normalizeWorkBuddy, WORKBUDDY_DEFAULTS } from "./workbuddy.ts";
+import type { WorkBuddyConfig } from "./workbuddy.ts";
+import { workbuddyServeStart, workbuddyServeStatus, workbuddyServeStop } from "./workbuddy-serve.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
@@ -63,6 +66,7 @@ type Config = {
   proxy: string;
   /** Marvis 后端：它启动时把网关 token 写进日志，读出来连 WebSocket 派活。 */
   marvis: MarvisConfig;
+  workbuddy: WorkBuddyConfig;
 };
 
 const DEFAULTS: Config = {
@@ -78,6 +82,7 @@ const DEFAULTS: Config = {
   gateway_upstream_port: 9270,
   proxy: "",
   marvis: MARVIS_DEFAULTS,
+  workbuddy: WORKBUDDY_DEFAULTS,
 };
 
 /** 代理地址校验：能解析、scheme 在允许清单里、主机名非空。http:// / http://:1 这类残缺值一律当没填。 */
@@ -107,6 +112,7 @@ function normalize(raw: any): Config {
     gateway_upstream_port: Number(raw?.gateway_upstream_port) >= 1 && Number(raw?.gateway_upstream_port) <= 65535 ? Math.floor(Number(raw.gateway_upstream_port)) : DEFAULTS.gateway_upstream_port,
     proxy: normalizeProxy(raw?.proxy),
     marvis: normalizeMarvis(raw?.marvis),
+  workbuddy: normalizeWorkBuddy(raw?.workbuddy),
   };
 }
 
@@ -802,6 +808,44 @@ export async function apply(ctx: Context) {
     res.end(JSON.stringify(body));
   });
 
+  ctx.web.api("/plugins/codex/workbuddy", async (req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      await reload();
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.trim() ? JSON.parse(raw) : {};
+      const action = String(body?.action ?? "status");
+      if (action === "status") return reply(200, await workbuddyStatus(cfg.workbuddy));
+      if (action === "probe") {
+        const prompt = String(body?.prompt ?? "回答两个字：收到").slice(0, 2000);
+        const r: any = await workbuddyProbe(cfg.workbuddy, prompt);
+        if (r.ok && r.version && r.version !== cfg.workbuddy.version_seen) {
+          cfg = { ...cfg, workbuddy: { ...cfg.workbuddy, version_seen: r.version } };
+          try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响 */ }
+        }
+        return reply(200, r);
+      }
+      if (action === "login") {
+        const info = await workbuddyServeStart(cfg.workbuddy, DATA, cfg.workbuddy.port || 8765);
+        return reply(info.ok ? 200 : 502, info);
+      }
+      if (action === "serve") {
+        return reply(200, await workbuddyServeStatus(DATA, cfg.workbuddy.port || 8765));
+      }
+      if (action === "servestop") {
+        return reply(200, await workbuddyServeStop(DATA, cfg.workbuddy.port || 8765));
+      }
+      return reply(400, { ok: false, error: "action 只能是 status / probe / login" });
+    } catch (error: any) {
+      return reply(500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
   ctx.web.api("/plugins/codex/runs", async (_req: any, res: any) => {
     const runs = await listRuns();
     const items = await Promise.all(runs.slice(0, 12).map((r) => describe(r)));
@@ -823,6 +867,7 @@ export async function apply(ctx: Context) {
   <div class="tabs" id="tabs">
     <button class="tab active" data-pg="run">运行</button>
     <button class="tab" data-pg="marvis">Marvis</button>
+    <button class="tab" data-pg="workbuddy">WorkBuddy</button>
     <button class="tab" data-pg="setup">设置</button>
   </div>
   <span id="msg"></span>
@@ -847,6 +892,27 @@ export async function apply(ctx: Context) {
     <input id="mvprompt" type="text" placeholder="比如：把「今天天气不错」翻成英文">
     <button id="mvrun" type="button">发</button>
     <div id="mvout" class="hint"></div>
+  </fieldset>
+</section>
+<section class="pg" id="pg-workbuddy" hidden>
+  <fieldset><legend>WorkBuddy（CodeBuddy CLI）</legend>
+    <p class="hint">腾讯那个桌面 agent 自带的官方 CLI。<code>-p</code> 一句一问、标准事件流，用自己账号的额度。比 Marvis 那条抠 token 走私有 WebSocket 的路稳。</p>
+    <div class="row">
+      <div><label for="wbport">登录页端口</label><input id="wbport" type="number" min="1024" max="65535" value="${cfg.workbuddy.port}"></div>
+    </div>
+    <p class="hint" id="wbinfo">读取中…</p>
+    <div class="row">
+      <div><button id="wblogin" type="button">起登录页</button></div>
+      <div><button id="wbstop" type="button">停掉</button></div>
+      <div><button id="wbcheck" type="button">查一次</button></div>
+    </div>
+    <p class="hint">「起登录页」会在本机起它自带的 <code>--serve</code>（127.0.0.1:8765），把带密码的地址抓出来给你。用浏览器打开那个地址，在里面登录一次，凭据就落到 <code>~/.codebuddy</code>，之后「试一句」就能用。</p>
+    <div id="wburl" class="hint"></div>
+  </fieldset>
+  <fieldset><legend>试一句</legend>
+    <input id="wbprompt" type="text" placeholder="比如：用一句话说明什么是哈希表">
+    <button id="wbprobe" type="button">发</button>
+    <div id="wbout" class="hint"></div>
   </fieldset>
 </section>
 <section class="pg" id="pg-setup" hidden>
@@ -906,6 +972,16 @@ export async function apply(ctx: Context) {
     <input id="mvconv" type="text" value="${esc(cfg.marvis.conversation_id)}" placeholder="留空用最近一条">
     <p class="hint">上次连通的版本：${esc(cfg.marvis.version_seen || "（还没连过）")}。对不上就说明 Marvis 升级过，协议可能要重摸。</p>
   </fieldset>
+  <fieldset><legend>WorkBuddy</legend>
+    <label for="wbhome">安装根目录</label>
+    <input id="wbhome" type="text" value="${esc(cfg.workbuddy.home)}" placeholder="D:\WorkBuddy">
+    <p class="hint">下面按版本号分子目录，自动取最新那个；它升级换了版本号也能跟上。</p>
+    <label for="wbnode">node.exe（留空自动扫）</label>
+    <input id="wbnode" type="text" value="${esc(cfg.workbuddy.node_exe)}" placeholder="留空从 ~/.workbuddy/binaries/node/versions 找">
+    <label for="wbcli">CLI 入口（留空自动扫）</label>
+    <input id="wbcli" type="text" value="${esc(cfg.workbuddy.cli_js)}" placeholder="留空从 <安装根>/versions/*/resources/app.asar.unpacked/cli/bin/codebuddy 找">
+    <p class="hint">上次验通的版本：${esc(cfg.workbuddy.version_seen || "（还没连过）")}。对不上说明它升级过。</p>
+  </fieldset>
   <fieldset><legend>记录</legend>
     <label for="keep">保留最近几次</label><input id="keep" type="number" min="1" max="500" value="${cfg.keep_runs}">
   </fieldset>
@@ -924,6 +1000,7 @@ $("save").onclick=async()=>{
     server_url:$("server").value,max_minutes:Number($("maxmin").value),keep_runs:Number($("keep").value),model:$("model").value,
     gateway_token:$("gtoken").value,gateway_upstream_port:Number($("gport").value),proxy:$("proxy").value,
     marvis:{install_dir:$("mvinstdir").value,port:Number($("mvport").value),timeout_seconds:Number($("mvtimeout").value),token:$("mvtoken").value,conversation_id:$("mvconv").value}};
+  body.workbuddy={home:$("wbhome").value,node_exe:$("wbnode").value,cli_js:$("wbcli").value,port:Number($("wbport").value)};
   $("save").disabled=true;
   try{
     const r=await fetch("/plugins/codex/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -988,6 +1065,42 @@ async function mvrun(){
 if($("mvcheck"))$("mvcheck").onclick=mvload;
 if($("mvrun"))$("mvrun").onclick=mvrun;
 if($("pg-marvis"))mvload();
+const wbpost=async(b)=>{const r=await fetch("/plugins/codex/workbuddy",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});return await r.json();};
+const wbshow=(t)=>{const el=$("wbout");if(el)el.textContent=t;};
+async function wbload(){
+  const el=$("wbinfo");if(!el)return;el.textContent="读取中…";
+  try{
+    const j=await wbpost({action:"status"});
+    if(!j.ok||!j.found){el.textContent="读不到："+(j.error||"没找到");return;}
+    el.textContent="CLI "+(j.cli_version||j.version||"?")+" · 登录状态还没验，点「试一句」看看"
+      +(j.version_changed?" · 它从 "+j.version_changed.from+" 变成了 "+j.version_changed.to:"");
+  }catch(e){el.textContent="读不到："+e;}
+}
+if($("wbcheck"))$("wbcheck").onclick=wbload;
+const wbshowUrl=(j)=>{
+  const box=$("wburl");if(!box)return;
+  if(!j||!j.url){box.innerHTML=j&&j.error?("起不来："+j.error):"登录页没在跑。";return;}
+  box.innerHTML="登录页：<a href=\""+j.url+"\" target=\"_blank\" rel=\"noreferrer\">"+j.url.replace(/\?password=.*/,"?password=…")+"</a>"
+    +"<br>密码 <code>"+(j.password||"?")+"</code>（链接里已经带了，一般不用手抄）"
+    +"<br>登录完回来点「试一句」。";
+};
+if($("wblogin"))$("wblogin").onclick=async()=>{
+  $("wblogin").disabled=true;wbshow("起服务…（最多二十来秒）");
+  try{const j=await wbpost({action:"login"});wbshow(j.ok?"登录页起来了，地址在下面。":"失败："+(j.error||"未知"));wbshowUrl(j);}
+  catch(e){wbshow("失败："+e);}finally{$("wblogin").disabled=false;}
+};
+if($("wbstop"))$("wbstop").onclick=async()=>{
+  $("wbstop").disabled=true;
+  try{const j=await wbpost({action:"servestop"});wbshow(j.note||(j.ok?"停了":"没停"));wbshowUrl(null);}
+  catch(e){wbshow("失败："+e);}finally{$("wbstop").disabled=false;}
+};
+if($("wbprobe"))$("wbprobe").onclick=async()=>{
+  const p=$("wbprompt").value.trim();if(!p){wbshow("先写一句");return;}
+  $("wbprobe").disabled=true;wbshow("等它说…（最多两分钟）");
+  try{const j=await wbpost({action:"probe",prompt:p});wbshow(j.ok?((j.seconds?"("+j.seconds+"s) ":"")+j.text):("失败："+(j.error||"未知")));}
+  catch(e){wbshow("失败："+e);}finally{$("wbprobe").disabled=false;}
+};
+if($("pg-workbuddy"))wbload();
 </script></body></html>`);
     },
     { title: "无头 Codex", settings: true, navigation: true },
