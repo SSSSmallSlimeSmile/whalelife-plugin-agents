@@ -1,0 +1,439 @@
+/*! Marvis 后端 —— 挂在「无头 Codex」插件下面的第二张嘴。
+ *
+ * 原理：Marvis（腾讯桌面 agent）启动时，主进程会在日志里打一行
+ *
+ *   AiStarter.GetGatewayToken → {"token":"<uuid>","port":10123}
+ *
+ * 用这个 token 连 ws://127.0.0.1:<port>/?token=…，发 agent.run，
+ * 收 ag_ui_event 流里的 TEXT_MESSAGE_CONTENT，拼出回答。
+ *
+ * 三条已知的脆弱点，代码按这个防：
+ * 1. token 每次启动都变 —— 每次调用都重读日志，不缓存。
+ * 2. 私有协议，版本一升级就可能改 —— 记住首次连通的版本号，变了在 status 里明说。
+ * 3. Marvis 没开就没有 token —— 直接报「没开」，不去猜。
+ */
+import net from "node:net";
+import crypto from "node:crypto";
+import { promises as fsp, existsSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+
+export type MarvisConfig = {
+  /** 安装根，下面按版本号分子目录。留空用 D:\\Marvis\\Application。 */
+  install_dir: string;
+  /** 网关端口。留空按日志里报的来。 */
+  port: number;
+  /** 手填 token。留空就从日志里捞。 */
+  token: string;
+  /** 单次最长等多少秒。 */
+  timeout_seconds: number;
+  /** 固定用哪个对话。留空取最近一条。 */
+  conversation_id: string;
+  /** 上次连通的版本号，用来发现它升级了。 */
+  version_seen: string;
+};
+
+export const MARVIS_DEFAULTS: MarvisConfig = {
+  install_dir: "D:\\Marvis\\Application",
+  port: 0,
+  token: "",
+  timeout_seconds: 90,
+  conversation_id: "",
+  version_seen: "",
+};
+
+export function normalizeMarvis(raw: any): MarvisConfig {
+  return {
+    install_dir: typeof raw?.install_dir === "string" && raw.install_dir.trim() ? raw.install_dir.trim() : MARVIS_DEFAULTS.install_dir,
+    port: Number(raw?.port) >= 1 && Number(raw?.port) <= 65535 ? Math.floor(Number(raw.port)) : 0,
+    token: typeof raw?.token === "string" && raw.token.trim().length >= 8 ? raw.token.trim() : "",
+    timeout_seconds: Number(raw?.timeout_seconds) > 0 ? Math.min(300, Math.floor(Number(raw.timeout_seconds))) : MARVIS_DEFAULTS.timeout_seconds,
+    conversation_id: typeof raw?.conversation_id === "string" ? raw.conversation_id.trim() : "",
+    version_seen: typeof raw?.version_seen === "string" ? raw.version_seen.trim() : "",
+  };
+}
+
+const cmpVer = (a: string, b: string) => {
+  const pa = a.split(".").map((x) => Number(x) || 0);
+  const pb = b.split(".").map((x) => Number(x) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d) return d;
+  }
+  return 0;
+};
+
+/** 找安装目录和版本。搬版本号是常态，不能写死。 */
+export function findInstall(dir: string): { root: string; version: string; appDir: string } | null {
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir).filter((n) => /^\d+\.\d+/.test(n));
+  } catch {
+    return null;
+  }
+  names.sort(cmpVer);
+  for (let i = names.length - 1; i >= 0; i--) {
+    const appDir = join(dir, names[i]);
+    try {
+      if (!statSync(appDir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    return { root: dir, version: names[i], appDir };
+  }
+  return null;
+}
+
+async function tailText(path: string, bytes = 400_000): Promise<string> {
+  try {
+    const fh = await fsp.open(path, "r");
+    try {
+      const st = await fh.stat();
+      const start = Math.max(0, st.size - bytes);
+      const len = st.size - start;
+      if (len <= 0) return "";
+      const buf = Buffer.alloc(len);
+      await fh.read(buf, 0, len, start);
+      return buf.toString("utf8");
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return "";
+  }
+}
+
+/** 候选日志：安装目录、运行库日志、以及 %APPDATA%\Marvis\logs。按修改时间新到旧。 */
+function logCandidates(appDir: string): string[] {
+  const list: { p: string; t: number }[] = [];
+  const push = (p: string) => {
+    try {
+      const st = statSync(p);
+      if (st.isFile() && st.size > 0) list.push({ p, t: st.mtimeMs });
+    } catch {
+      /* 没有就算了 */
+    }
+  };
+  const pushDir = (d: string, depth = 1) => {
+    let names: string[] = [];
+    try {
+      names = readdirSync(d);
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      const full = join(d, n);
+      let isDir = false;
+      try {
+        isDir = statSync(full).isDirectory();
+      } catch {
+        continue;
+      }
+      if (isDir) {
+        if (depth > 0) pushDir(full, depth - 1);
+      } else if (/\.log$/i.test(n)) push(full);
+    }
+  };
+  for (const n of ["Marvis.log", "main.log", "MarvisHost.log", "MarvisAgent.log"]) push(join(appDir, n));
+  pushDir(join(appDir, "win32-native", "logs"));
+  pushDir(join(appDir, "Library", "Logs"), 2);
+  pushDir(join(homedir(), "AppData", "Roaming", "Marvis", "logs"));
+  pushDir(join(homedir(), "AppData", "Roaming", "Marvis", "logs", "Crashpad"), 0);
+  return [...new Map(list.sort((a, b) => b.t - a.t).map((x) => [x.p, x])).values()].map((x) => x.p);
+}
+
+export type TokenHit = { token: string; port: number; from: string };
+
+/**
+ * 从日志里捞网关 token。取最后一次出现的那条 —— token 每次启动都变，
+ * 旧的留着没用，拿最新的才连得上。
+ */
+export async function findToken(appDir: string): Promise<TokenHit | null> {
+  for (const file of logCandidates(appDir)) {
+    const text = await tailText(file);
+    if (!text) continue;
+    const idx = text.lastIndexOf("GetGatewayToken");
+    if (idx < 0) continue;
+    const seg = text.slice(idx, idx + 600);
+    const m = seg.match(/"token"\s*:\s*"([0-9A-Za-z_-]{8,})"/);
+    if (!m) continue;
+    const pm = seg.match(/"port"\s*:\s*(\d{2,5})/);
+    return { token: m[1], port: pm ? Number(pm[1]) : 10123, from: file };
+  }
+  return null;
+}
+
+export type WsApi = {
+  send(obj: any): void;
+  call(event: string, payload: any, opts?: { timeout?: number }): Promise<any>;
+  on(fn: (m: any) => void): () => void;
+  close(): void;
+};
+
+/** 最小 WebSocket 客户端：不引第三方库，自己组帧。 */
+export function wsConnect(port: number, token: string, host = "127.0.0.1", handshakeMs = 10_000): Promise<WsApi> {
+  return new Promise((resolveP, rejectP) => {
+    let settled = false;
+    const fail = (e: Error) => {
+      if (settled) return;
+      settled = true;
+      try {
+        s.destroy();
+      } catch {
+        /* 已经断了 */
+      }
+      rejectP(e);
+    };
+    const s = net.connect(port, host);
+    s.setTimeout(handshakeMs, () => fail(new Error(`连 ${host}:${port} 超时 —— Marvis 开着吗`)));
+    let hs = false;
+    let buf = Buffer.alloc(0);
+    const listeners: ((m: any) => void)[] = [];
+    const api: WsApi = {
+      send(obj) {
+        const p = Buffer.from(JSON.stringify(obj), "utf8");
+        const m = crypto.randomBytes(4);
+        let h: Buffer;
+        if (p.length < 126) h = Buffer.from([0x81, 0x80 | p.length]);
+        else {
+          h = Buffer.alloc(4);
+          h[0] = 0x81;
+          h[1] = 0x80 | 126;
+          h.writeUInt16BE(p.length, 2);
+        }
+        const masked = Buffer.from(p);
+        for (let i = 0; i < masked.length; i++) masked[i] ^= m[i % 4];
+        try {
+          s.write(Buffer.concat([h, m, masked]));
+        } catch {
+          /* 对端关了 */
+        }
+      },
+      call(event, payload, opts) {
+        const rid = `${Date.now() % 1e6}${Math.floor(Math.random() * 1000)}`;
+        const timeout = opts?.timeout ?? 30_000;
+        return new Promise((res) => {
+          let done = false;
+          const off = api.on((msg) => {
+            if (done) return;
+            if (msg && msg.type === "ack" && msg.requestId === rid) {
+              done = true;
+              off();
+              res(msg);
+            }
+          });
+          setTimeout(() => {
+            if (done) return;
+            done = true;
+            off();
+            res({ timeout: true });
+          }, timeout);
+          api.send({ event, requestId: rid, payload });
+        });
+      },
+      on(fn) {
+        listeners.push(fn);
+        return () => {
+          const i = listeners.indexOf(fn);
+          if (i >= 0) listeners.splice(i, 1);
+        };
+      },
+      close() {
+        try {
+          s.destroy();
+        } catch {
+          /* 已经断了 */
+        }
+      },
+    };
+
+    const parse = () => {
+      while (buf.length >= 2) {
+        const op = buf[0] & 0x0f;
+        const b1 = buf[1];
+        const masked = (b1 & 0x80) !== 0;
+        let len = b1 & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          off = 10;
+        }
+        if (masked) off += 4;
+        if (buf.length < off + len) return;
+        const payload = buf.subarray(off, off + len);
+        buf = buf.subarray(off + len);
+        if (op === 1) {
+          let msg: any;
+          try {
+            msg = JSON.parse(payload.toString("utf8"));
+          } catch {
+            continue;
+          }
+          for (const fn of [...listeners]) fn(msg);
+        } else if (op === 8) {
+          api.close();
+        }
+      }
+    };
+
+    s.on("connect", () => {
+      s.write(
+        `GET /?token=${token} HTTP/1.1\r\nHost: ${host}:${port}\r\n` +
+          `Upgrade: websocket\r\nConnection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString("base64")}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    });
+    s.on("data", (d) => {
+      if (!hs) {
+        const i = d.indexOf("\r\n\r\n");
+        if (i < 0) return;
+        const head = d.subarray(0, i).toString();
+        if (!/ 101 /.test(head.split("\r\n")[0] + " ")) return fail(new Error("握手被拒：" + head.split("\r\n")[0]));
+        hs = true;
+        settled = true;
+        buf = d.subarray(i + 4);
+        s.setTimeout(0);
+        parse();
+        resolveP(api);
+        return;
+      }
+      buf = Buffer.concat([buf, d]);
+      parse();
+    });
+    s.on("error", (e) => fail(new Error(`连不上 ${host}:${port} —— ${e.message}`)));
+    s.on("close", () => fail(new Error("连接被关掉了")));
+  });
+}
+
+export type MarvisReply = {
+  ok: boolean;
+  text?: string;
+  conversation_id?: string | null;
+  seconds?: number;
+  version?: string;
+  version_changed?: { from: string; to: string } | null;
+  token_from?: string;
+  error?: string;
+};
+
+/** 发一句话，等它说完。 */
+export async function marvisAsk(cfg: MarvisConfig, prompt: string): Promise<MarvisReply> {
+  const inst = findInstall(cfg.install_dir);
+  if (!inst) return { ok: false, error: `没找到 Marvis 安装目录：${cfg.install_dir}` };
+
+  let token = cfg.token;
+  let port = cfg.port || 10123;
+  let tokenFrom = "配置里填的";
+  if (!token) {
+    const hit = await findToken(inst.appDir);
+    if (!hit) return { ok: false, error: `Marvis 没在跑吧——日志里找不到网关 token（找过 ${inst.appDir} 和 %APPDATA%\\Marvis\\logs）。先把 Marvis 打开。` };
+    token = hit.token;
+    port = cfg.port || hit.port;
+    tokenFrom = hit.from;
+  }
+
+  let api: WsApi;
+  try {
+    api = await wsConnect(port, token);
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e), version: inst.version, token_from: tokenFrom };
+  }
+
+  try {
+    let cid = cfg.conversation_id;
+    if (!cid) {
+      const r = await api.call("agent.action", { action: "conversations.list", limit: 1 }, { timeout: 10_000 });
+      cid = r?.data?.data?.conversations?.[0]?.conversation_id ?? "";
+      if (!cid) return { ok: false, error: "连上了，但拿不到任何对话 id（conversations.list 空）" };
+    }
+
+    let out = "";
+    let finished = false;
+    let runError = "";
+    const off = api.on((m) => {
+      if (m?.event === "ag_ui_event") {
+        const t = m.data?.type;
+        if (t === "TEXT_MESSAGE_CONTENT" && typeof m.data?.delta === "string") out += m.data.delta;
+        else if (t === "RUN_FINISHED") finished = true;
+        else if (t === "RUN_ERROR") {
+          finished = true;
+          runError = String(m.data?.message ?? m.data?.error ?? "RUN_ERROR");
+        }
+      } else if (m?.event === "agent.run" && m.type === "ack" && m.data?.ok === false) {
+        finished = true;
+        runError = String(m.data?.message ?? m.data?.error ?? "ack 里 ok=false");
+      }
+    });
+
+    const t0 = Date.now();
+    const ack = await api.call("agent.run", { conversation_id: cid, message: prompt }, { timeout: 20_000 });
+    if (ack?.timeout) {
+      off();
+      return { ok: false, error: "发出去了，但 20 秒没收到 ack", version: inst.version, token_from: tokenFrom };
+    }
+
+    const limitMs = Math.max(5, cfg.timeout_seconds) * 1000;
+    while (!finished && Date.now() - t0 < limitMs) await new Promise((r) => setTimeout(r, 250));
+    off();
+
+    const seconds = Number(((Date.now() - t0) / 1000).toFixed(1));
+    const versionChanged =
+      cfg.version_seen && cfg.version_seen !== inst.version ? { from: cfg.version_seen, to: inst.version } : null;
+
+    if (runError) return { ok: false, error: runError, conversation_id: cid, seconds, version: inst.version, version_changed: versionChanged, token_from: tokenFrom };
+    if (!out.trim()) {
+      return {
+        ok: false,
+        error: finished ? "它结束了，但一个字没说（可能是纯工具调用，或这一步没内容）" : `等了 ${seconds} 秒还没说完`,
+        conversation_id: cid,
+        seconds,
+        version: inst.version,
+        version_changed: versionChanged,
+        token_from: tokenFrom,
+      };
+    }
+    return { ok: true, text: out.trim(), conversation_id: cid, seconds, version: inst.version, version_changed: versionChanged, token_from: tokenFrom };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e), version: inst.version, token_from: tokenFrom };
+  } finally {
+    api.close();
+  }
+}
+
+/** 看一眼现状：装在哪、跑着没有、token 拿不拿得到、额度多少。不起会话。 */
+export async function marvisStatus(cfg: MarvisConfig): Promise<any> {
+  const inst = findInstall(cfg.install_dir);
+  if (!inst) {
+    return { ok: false, error: `没找到 Marvis 安装目录：${cfg.install_dir}`, install_dir: cfg.install_dir };
+  }
+  const hit = cfg.token ? { token: cfg.token, port: cfg.port || 10123, from: "配置里填的" } : await findToken(inst.appDir);
+  const out: any = {
+    ok: true,
+    install_dir: inst.root,
+    version: inst.version,
+    version_seen: cfg.version_seen || null,
+    version_changed: cfg.version_seen && cfg.version_seen !== inst.version ? { from: cfg.version_seen, to: inst.version } : null,
+    token: hit ? { found: true, port: hit.port, from: hit.from } : { found: false, note: "日志里没找到——Marvis 开着吗" },
+  };
+  if (!hit) return out;
+
+  let api: WsApi | null = null;
+  try {
+    api = await wsConnect(hit.port, hit.token, "127.0.0.1", 4000);
+    out.connected = true;
+    const w = await api.call("agent.action", { action: "token.wallet" }, { timeout: 8000 });
+    out.wallet = w?.data?.data ?? w?.data ?? null;
+  } catch (e: any) {
+    out.connected = false;
+    out.connect_error = String(e?.message ?? e);
+  } finally {
+    api?.close();
+  }
+  return out;
+}

@@ -29,6 +29,8 @@ import { createWriteStream, existsSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { marvisAsk, marvisStatus, normalizeMarvis, MARVIS_DEFAULTS } from "./marvis.ts";
+import type { MarvisConfig } from "./marvis.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
@@ -59,6 +61,8 @@ type Config = {
   gateway_upstream_port: number;
   /** 给 Codex 子进程注入的代理，例如 http://127.0.0.1:10808。留空不注入。 */
   proxy: string;
+  /** Marvis 后端：它启动时把网关 token 写进日志，读出来连 WebSocket 派活。 */
+  marvis: MarvisConfig;
 };
 
 const DEFAULTS: Config = {
@@ -73,6 +77,7 @@ const DEFAULTS: Config = {
   gateway_skill_dir: "C:\\Users\\SmallSlimeSmile\\.agents\\skills\\whalelife-readonly",
   gateway_upstream_port: 9270,
   proxy: "",
+  marvis: MARVIS_DEFAULTS,
 };
 
 /** 代理地址校验：能解析、scheme 在允许清单里、主机名非空。http:// / http://:1 这类残缺值一律当没填。 */
@@ -101,6 +106,7 @@ function normalize(raw: any): Config {
     gateway_skill_dir: typeof raw?.gateway_skill_dir === "string" && raw.gateway_skill_dir.trim() ? raw.gateway_skill_dir.trim() : DEFAULTS.gateway_skill_dir,
     gateway_upstream_port: Number(raw?.gateway_upstream_port) >= 1 && Number(raw?.gateway_upstream_port) <= 65535 ? Math.floor(Number(raw.gateway_upstream_port)) : DEFAULTS.gateway_upstream_port,
     proxy: normalizeProxy(raw?.proxy),
+    marvis: normalizeMarvis(raw?.marvis),
   };
 }
 
@@ -659,6 +665,55 @@ export async function apply(ctx: Context) {
     },
   });
 
+
+  ctx.tools.register({
+    name: "marvis_status",
+    description:
+      "看 Marvis 后端的现状：装在哪、什么版本、它的网关 token 能不能从日志里读到、连不连得上、还剩多少额度。不起会话、不发消息。",
+    schema: { type: "object", properties: {}, required: [] },
+    danger: "safe",
+    run: async () => {
+      await reload();
+      return JSON.stringify(await marvisStatus(cfg.marvis));
+    },
+  });
+
+  ctx.tools.register({
+    name: "marvis_run",
+    description:
+      "让 Marvis 干一件轻活，同步等它说完（翻译、总结、改写这类）。它跑在本机那个桌面 agent 里，用它的额度，不占这边的上下文。跟 codex_run 不同：这个是等结果回来，不是后台跑。",
+    schema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "要它做什么" },
+        conversation_id: { type: "string", description: "接某个已有对话，省略用最近一条" },
+        timeout_seconds: { type: "integer", description: "最多等几秒，默认按配置的 90" },
+      },
+      required: ["prompt"],
+    },
+    danger: "ask",
+    run: async (args: any) => {
+      await reload();
+      const prompt = String(args?.prompt ?? "").trim();
+      if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
+      const use: MarvisConfig = {
+        ...cfg.marvis,
+        conversation_id:
+          typeof args?.conversation_id === "string" && args.conversation_id.trim()
+            ? args.conversation_id.trim()
+            : cfg.marvis.conversation_id,
+      };
+      const t = Number(args?.timeout_seconds);
+      if (t > 0) use.timeout_seconds = Math.min(300, Math.floor(t));
+      const r = await marvisAsk(use, prompt);
+      if (r.ok && r.version && r.version !== cfg.marvis.version_seen) {
+        cfg = { ...cfg, marvis: { ...cfg.marvis, version_seen: r.version } };
+        try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
+      }
+      return JSON.stringify(r);
+    },
+  });
+
   ctx.web.api("/plugins/codex/save", async (req: any, res: any) => {
     const reply = (code: number, body: any) => {
       res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -669,7 +724,7 @@ export async function apply(ctx: Context) {
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const raw = Buffer.concat(chunks).toString("utf8");
       const patch = raw.trim() ? JSON.parse(raw) : {};
-      const merged = normalize({ ...cfg, ...patch });
+      const merged = normalize({ ...cfg, ...patch, marvis: { ...cfg.marvis, ...(patch?.marvis ?? {}) } });
       await ctx.config.save("config.json", merged);
       cfg = merged;
       await syncGateway(merged);
@@ -709,6 +764,44 @@ export async function apply(ctx: Context) {
     }
   });
 
+  ctx.web.api("/plugins/codex/marvis/run", async (req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      await reload();
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.trim() ? JSON.parse(raw) : {};
+      const prompt = String(body?.prompt ?? "").trim();
+      if (!prompt) return reply(400, { ok: false, error: "prompt 不能为空" });
+      const t = Number(body?.timeout_seconds);
+      const use: MarvisConfig = t > 0 ? { ...cfg.marvis, timeout_seconds: Math.min(300, Math.floor(t)) } : cfg.marvis;
+      const r = await marvisAsk(use, prompt);
+      if (r.ok && r.version && r.version !== cfg.marvis.version_seen) {
+        cfg = { ...cfg, marvis: { ...cfg.marvis, version_seen: r.version } };
+        try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响 */ }
+      }
+      return reply(200, r);
+    } catch (error: any) {
+      return reply(500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/codex/marvis", async (_req: any, res: any) => {
+    await reload();
+    let body: any;
+    try {
+      body = await marvisStatus(cfg.marvis);
+    } catch (error: any) {
+      body = { ok: false, error: error?.message ?? String(error) };
+    }
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  });
+
   ctx.web.api("/plugins/codex/runs", async (_req: any, res: any) => {
     const runs = await listRuns();
     const items = await Promise.all(runs.slice(0, 12).map((r) => describe(r)));
@@ -729,6 +822,7 @@ export async function apply(ctx: Context) {
 <div class="panel-header">
   <div class="tabs" id="tabs">
     <button class="tab active" data-pg="run">运行</button>
+    <button class="tab" data-pg="marvis">Marvis</button>
     <button class="tab" data-pg="setup">设置</button>
   </div>
   <span id="msg"></span>
@@ -741,6 +835,18 @@ export async function apply(ctx: Context) {
   </fieldset>
   <fieldset><legend>最近几次</legend>
     <div id="runs" class="hint">读取中…</div>
+  </fieldset>
+</section>
+<section class="pg" id="pg-marvis" hidden>
+  <fieldset><legend>Marvis 后端</legend>
+    <p class="hint">腾讯那个桌面 agent。它启动时把网关 token 写进日志，这边读出来连它的 WebSocket，发一句话、收回答。轻活（翻译、总结、改写）丢给它，用它的额度，不占这边的上下文。</p>
+    <p class="hint" id="mvinfo">读取中…</p>
+    <button id="mvcheck" type="button">查一次</button>
+  </fieldset>
+  <fieldset><legend>试一句</legend>
+    <input id="mvprompt" type="text" placeholder="比如：把「今天天气不错」翻成英文">
+    <button id="mvrun" type="button">发</button>
+    <div id="mvout" class="hint"></div>
   </fieldset>
 </section>
 <section class="pg" id="pg-setup" hidden>
@@ -785,6 +891,21 @@ export async function apply(ctx: Context) {
     </div>
     <p class="hint" id="gstat">网关状态：读取中…</p>
   </fieldset>
+  <fieldset><legend>Marvis</legend>
+    <label for="mvinstdir">安装目录</label>
+    <input id="mvinstdir" type="text" value="${esc(cfg.marvis.install_dir)}" placeholder="D:\\Marvis\\Application">
+    <p class="hint">下面按版本号分子目录，自动取最新那个；它升级换了版本号也能跟上。</p>
+    <div class="row">
+      <div><label for="mvport">网关端口</label><input id="mvport" type="number" min="0" max="65535" value="${cfg.marvis.port}"></div>
+      <div><label for="mvtimeout">最多等（秒）</label><input id="mvtimeout" type="number" min="5" max="300" value="${cfg.marvis.timeout_seconds}"></div>
+    </div>
+    <p class="hint">端口填 0 就按日志里报的来。</p>
+    <label for="mvtoken">token（一般不用填）</label>
+    <input id="mvtoken" type="text" value="${esc(cfg.marvis.token)}" placeholder="留空自动从日志里捞，它每次启动都会换">
+    <label for="mvconv">固定对话 id</label>
+    <input id="mvconv" type="text" value="${esc(cfg.marvis.conversation_id)}" placeholder="留空用最近一条">
+    <p class="hint">上次连通的版本：${esc(cfg.marvis.version_seen || "（还没连过）")}。对不上就说明 Marvis 升级过，协议可能要重摸。</p>
+  </fieldset>
   <fieldset><legend>记录</legend>
     <label for="keep">保留最近几次</label><input id="keep" type="number" min="1" max="500" value="${cfg.keep_runs}">
   </fieldset>
@@ -801,7 +922,8 @@ document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
 $("save").onclick=async()=>{
   const body={codex_exe:$("exe").value,default_sandbox:$("sandbox").value,default_cwd:$("cwd").value,
     server_url:$("server").value,max_minutes:Number($("maxmin").value),keep_runs:Number($("keep").value),model:$("model").value,
-    gateway_token:$("gtoken").value,gateway_upstream_port:Number($("gport").value),proxy:$("proxy").value};
+    gateway_token:$("gtoken").value,gateway_upstream_port:Number($("gport").value),proxy:$("proxy").value,
+    marvis:{install_dir:$("mvinstdir").value,port:Number($("mvport").value),timeout_seconds:Number($("mvtimeout").value),token:$("mvtoken").value,conversation_id:$("mvconv").value}};
   $("save").disabled=true;
   try{
     const r=await fetch("/plugins/codex/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -824,7 +946,7 @@ $("ggen").onclick=()=>{const a=new Uint8Array(32);crypto.getRandomValues(a);$("g
 fetch("/plugins/codex/gateway",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"status"})}).then(r=>r.json()).then(j=>{const el=$("gstat");if(el)el.textContent=j.ok?("网关状态："+(j.status===200?"在听":"未通")):("网关状态：失败 · "+(j.error||"未知"));}).catch(()=>{});
 (async()=>{
   try{
-    const r=await fetch("/plugins/codex/runs",{cache:"no-store"});
+    const r=await fetch("/plugins/codex/runs",{method:"POST"});
     const j=await r.json();
     const box=$("runs");
     if(!j.ok){box.textContent="读取失败";return;}
@@ -837,6 +959,35 @@ fetch("/plugins/codex/gateway",{method:"POST",headers:{"Content-Type":"applicati
       "</div>").join("");
   }catch(e){$("runs").textContent="读取失败："+e;}
 })();
+async function mvload(){
+  const el=$("mvinfo");
+  if(!el) return;
+  el.textContent="读取中…";
+  try{
+    const r=await fetch("/plugins/codex/marvis",{method:"POST"});
+    const j=await r.json();
+    if(!j.ok){el.textContent="读不到："+(j.error||"未知");return;}
+    const t=j.token&&j.token.found?("token 在 "+(j.token.from||"").split("\\\\").pop()+" · 端口 "+j.token.port):"token 没找到（Marvis 开着吗）";
+    const w=j.wallet&&(j.wallet.available!==undefined||j.wallet.used!==undefined)?(" · 额度 剩 "+(j.wallet.available??"?")+" / 共 "+(j.wallet.total??"?")):"";
+    el.textContent="版本 "+j.version+" · "+t+" · "+(j.connected?"连得上":"连不上"+(j.connect_error?"（"+j.connect_error+"）":""))+w
+      +(j.version_changed?" · 它从 "+j.version_changed.from+" 升到了 "+j.version_changed.to+"，协议可能要重摸":"");
+  }catch(e){el.textContent="读不到："+e;}
+}
+function mvshow(t){const el=$("mvout");if(el)el.textContent=t;}
+async function mvrun(){
+  const p=$("mvprompt").value.trim();
+  if(!p){mvshow("先写一句");return;}
+  const b=$("mvrun");b.disabled=true;mvshow("等它说…（最多 90 秒）");
+  try{
+    const r=await fetch("/plugins/codex/marvis/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt:p})});
+    const j=await r.json();
+    mvshow(j.ok?((j.seconds?"("+j.seconds+"s) ":"")+j.text):("失败："+(j.error||"未知")));
+  }catch(e){mvshow("失败："+e);}
+  finally{b.disabled=false;}
+}
+if($("mvcheck"))$("mvcheck").onclick=mvload;
+if($("mvrun"))$("mvrun").onclick=mvrun;
+if($("pg-marvis"))mvload();
 </script></body></html>`);
     },
     { title: "无头 Codex", settings: true, navigation: true },
