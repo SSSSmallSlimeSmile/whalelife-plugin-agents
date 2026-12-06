@@ -139,6 +139,8 @@ function logCandidates(appDir: string): string[] {
   pushDir(join(appDir, "Library", "Logs"), 2);
   pushDir(join(homedir(), "AppData", "Roaming", "Marvis", "logs"));
   pushDir(join(homedir(), "AppData", "Roaming", "Marvis", "logs", "Crashpad"), 0);
+  // 实测 1.60.3700.78 把日志写在 %LOCALAPPDATA%\Temp\Tencent\Marvis\logs
+  pushDir(join(homedir(), "AppData", "Local", "Temp", "Tencent", "Marvis", "logs"));
   return [...new Map(list.sort((a, b) => b.t - a.t).map((x) => [x.p, x])).values()].map((x) => x.p);
 }
 
@@ -155,9 +157,9 @@ export async function findToken(appDir: string): Promise<TokenHit | null> {
     const idx = text.lastIndexOf("GetGatewayToken");
     if (idx < 0) continue;
     const seg = text.slice(idx, idx + 600);
-    const m = seg.match(/"token"\s*:\s*"([0-9A-Za-z_-]{8,})"/);
+    const m = seg.match(/\\?"token\\?"\s*:\s*\\?"([0-9A-Za-z_-]{8,})\\?"/);
     if (!m) continue;
-    const pm = seg.match(/"port"\s*:\s*(\d{2,5})/);
+    const pm = seg.match(/\\?"port\\?"\s*:\s*(\d{2,5})/);
     return { token: m[1], port: pm ? Number(pm[1]) : 10123, from: file };
   }
   return null;

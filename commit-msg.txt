@@ -1,0 +1,11 @@
+fix(marvis): 认 1.60.3700.78 的日志位置与转义 token（0.3.1）
+
+- 候选日志补 %LOCALAPPDATA%\Temp\Tencent\Marvis\logs —— 实测这一版
+  的 GetGatewayToken 只写在这里，%APPDATA%\Marvis\logs 是空的
+- token/port 正则允许前面的反斜杠：日志里整行是转义过的 JSON
+  字符串（\"token\":\"...\"），原正则匹配不到，导致"日志里没找到"
+- 版本自检第一次连上就记住 version_seen，1.60.3700.78 已记
+
+实测（Marvis 已登录，10123 在听）：
+  marvis_status   token found · connected true · 钱包可用 993 万 token
+  marvis_run      「把今天天气不错翻成英文」→ The weather is nice today. 2.3s

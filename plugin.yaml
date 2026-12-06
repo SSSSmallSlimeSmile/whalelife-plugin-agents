@@ -1,6 +1,6 @@
 id: codex
 name: 无头 Codex
 description: 后台起外部 agent 干一件活：Codex 走 codex exec（后台跑、不弹窗口），Marvis 走它自己的本机网关（同步等回答）。工具里能读 Codex 任意一条线程的问答，也能给一条 uuid 接着聊。
-version: 0.3.0
+version: 0.3.1
 apiVersion: "1.0.0"
 depends: [web, tools]
