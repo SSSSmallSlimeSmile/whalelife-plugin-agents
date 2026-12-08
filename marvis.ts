@@ -84,22 +84,37 @@ export function findInstall(dir: string): { root: string; version: string; appDi
   return null;
 }
 
-async function tailText(path: string, bytes = 400_000): Promise<string> {
+/**
+ * 从文件尾部往前分块扫，块之间留重叠防跨块截断。
+ * 原因：1.60.3700.78 的 Marvis.log 几分钟就能写几百 KB，
+ * token 那行很快被挤出固定长度的尾部窗口，只读尾巴会漏。
+ */
+async function scanFromEnd(path: string, needle: string, chunk = 512 * 1024, maxBytes = 64 * 1024 * 1024): Promise<string | null> {
+  const overlap = 4096;
   try {
     const fh = await fsp.open(path, "r");
     try {
       const st = await fh.stat();
-      const start = Math.max(0, st.size - bytes);
-      const len = st.size - start;
-      if (len <= 0) return "";
-      const buf = Buffer.alloc(len);
-      await fh.read(buf, 0, len, start);
-      return buf.toString("utf8");
+      let end = st.size;
+      const floor = Math.max(0, st.size - maxBytes);
+      while (end > floor) {
+        const start = Math.max(floor, end - chunk);
+        const from = Math.max(floor, start - overlap);
+        const len = end - from;
+        if (len <= 0) break;
+        const buf = Buffer.alloc(len);
+        await fh.read(buf, 0, len, from);
+        const text = buf.toString("utf8");
+        const idx = text.lastIndexOf(needle);
+        if (idx >= 0) return text.slice(idx, idx + 600);
+        end = start;
+      }
+      return null;
     } finally {
       await fh.close();
     }
   } catch {
-    return "";
+    return null;
   }
 }
 
@@ -152,11 +167,8 @@ export type TokenHit = { token: string; port: number; from: string };
  */
 export async function findToken(appDir: string): Promise<TokenHit | null> {
   for (const file of logCandidates(appDir)) {
-    const text = await tailText(file);
-    if (!text) continue;
-    const idx = text.lastIndexOf("GetGatewayToken");
-    if (idx < 0) continue;
-    const seg = text.slice(idx, idx + 600);
+    const seg = await scanFromEnd(file, "GetGatewayToken");
+    if (!seg) continue;
     const m = seg.match(/\\?"token\\?"\s*:\s*\\?"([0-9A-Za-z_-]{8,})\\?"/);
     if (!m) continue;
     const pm = seg.match(/\\?"port\\?"\s*:\s*(\d{2,5})/);
