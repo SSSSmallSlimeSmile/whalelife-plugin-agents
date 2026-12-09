@@ -34,6 +34,8 @@ import type { MarvisConfig } from "./marvis.ts";
 import { workbuddyStatus, workbuddyProbe, workbuddyLoginScript, workbuddyOpenLogin, normalizeWorkBuddy, WORKBUDDY_DEFAULTS } from "./workbuddy.ts";
 import type { WorkBuddyConfig } from "./workbuddy.ts";
 import { workbuddyServeStart, workbuddyServeStatus, workbuddyServeStop } from "./workbuddy-serve.ts";
+import { antigravityAsk, antigravityStatus, normalizeAntigravity, ANTIGRAVITY_DEFAULTS } from "./antigravity.ts";
+import type { AntigravityConfig } from "./antigravity.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
@@ -67,6 +69,8 @@ type Config = {
   /** Marvis 后端：它启动时把网关 token 写进日志，读出来连 WebSocket 派活。 */
   marvis: MarvisConfig;
   workbuddy: WorkBuddyConfig;
+  /** Antigravity：内置的 language_server.exe 带 agentapi，能建对话并落盘回答。 */
+  antigravity: AntigravityConfig;
 };
 
 const DEFAULTS: Config = {
@@ -83,6 +87,7 @@ const DEFAULTS: Config = {
   proxy: "",
   marvis: MARVIS_DEFAULTS,
   workbuddy: WORKBUDDY_DEFAULTS,
+  antigravity: ANTIGRAVITY_DEFAULTS,
 };
 
 /** 代理地址校验：能解析、scheme 在允许清单里、主机名非空。http:// / http://:1 这类残缺值一律当没填。 */
@@ -112,7 +117,8 @@ function normalize(raw: any): Config {
     gateway_upstream_port: Number(raw?.gateway_upstream_port) >= 1 && Number(raw?.gateway_upstream_port) <= 65535 ? Math.floor(Number(raw.gateway_upstream_port)) : DEFAULTS.gateway_upstream_port,
     proxy: normalizeProxy(raw?.proxy),
     marvis: normalizeMarvis(raw?.marvis),
-  workbuddy: normalizeWorkBuddy(raw?.workbuddy),
+    workbuddy: normalizeWorkBuddy(raw?.workbuddy),
+    antigravity: normalizeAntigravity(raw?.antigravity),
   };
 }
 
@@ -714,6 +720,49 @@ export async function apply(ctx: Context) {
       const r = await marvisAsk(use, prompt);
       if (r.ok && r.version && r.version !== cfg.marvis.version_seen) {
         cfg = { ...cfg, marvis: { ...cfg.marvis, version_seen: r.version } };
+        try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
+      }
+      return JSON.stringify(r);
+    },
+  });
+
+  ctx.tools.register({
+    name: "antigravity_status",
+    description:
+      "看 Antigravity（Google 那个 IDE）的后端在不在：daemon 端口、版本、会话数。不派活，只查看。",
+    schema: { type: "object", properties: {} },
+    danger: "safe",
+    run: async () => {
+      await reload();
+      return JSON.stringify(await antigravityStatus(cfg.antigravity));
+    },
+  });
+
+  ctx.tools.register({
+    name: "antigravity_run",
+    description:
+      "让 Antigravity 里的 Gemini 干一件活，同步等它说完。它在那个 IDE 的上下文里跑，擅长读代码、出方案、做审美判断。跟 codex_run 不同：这个是等结果回来。",
+    schema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "要它做什么" },
+        model: { type: "string", description: "flash_lite / flash / pro / 具体模型 id，省略按配置" },
+        timeout_seconds: { type: "integer", description: "最多等几秒，默认按配置的 240" },
+      },
+      required: ["prompt"],
+    },
+    danger: "ask",
+    run: async (args: any) => {
+      await reload();
+      const prompt = String(args?.prompt ?? "").trim();
+      if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
+      const use: AntigravityConfig = { ...cfg.antigravity };
+      if (typeof args?.model === "string" && args.model.trim()) use.model = args.model.trim();
+      const t = Number(args?.timeout_seconds);
+      if (t > 0) use.timeout_seconds = Math.min(1800, Math.floor(t));
+      const r = await antigravityAsk(use, prompt);
+      if (r.ok && r.version && r.version !== cfg.antigravity.version_seen) {
+        cfg = { ...cfg, antigravity: { ...cfg.antigravity, version_seen: r.version } };
         try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
       }
       return JSON.stringify(r);
