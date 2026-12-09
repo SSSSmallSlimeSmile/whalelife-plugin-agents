@@ -40,8 +40,25 @@ import type { AntigravityConfig } from "./antigravity.ts";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
 const RUNS = join(DATA, "runs");
+/** 同步等结果的派活（marvis / antigravity）的临时登记：起手写一条，结束删掉。
+ *  thinking-space 的「事件组」读这个目录，才知道它们正在处理。 */
+const LIVE = join(DATA, "live");
+let liveSeq = 0;
+async function liveBegin(kind: string, title: string): Promise<string> {
+  const id = kind + "-" + Date.now() + "-" + ++liveSeq;
+  try {
+    await mkdir(LIVE, { recursive: true });
+    await writeFile(join(LIVE, id + ".json"), JSON.stringify({ id, kind, title: String(title ?? "").slice(0, 120), started: Date.now() }), "utf8");
+  } catch { /* 登记不上不影响干活 */ }
+  return id;
+}
+async function liveEnd(id: string) {
+  try { await rm(join(LIVE, id + ".json"), { force: true }); } catch { /* 同上 */ }
+}
 
 type Sandbox = "read-only" | "workspace-write";
+/** 审批策略。非交互执行没人能点批准，默认给 never，否则一律卡死。 */
+type Approval = "never" | "on-request" | "on-failure" | "untrusted";
 
 type Config = {
   /** codex.exe 路径。留空自动找。 */
@@ -277,6 +294,7 @@ export async function apply(ctx: Context) {
   const start = async (opts: {
     prompt: string;
     sandbox?: Sandbox;
+    approval?: Approval;
     cwd?: string;
     resume?: string;
     model?: string;
@@ -297,7 +315,8 @@ export async function apply(ctx: Context) {
     const errFile = join(dir, "stderr.log");
 
     const sandbox = opts.sandbox ?? cfg.default_sandbox;
-    const args = ["exec", "-s", sandbox, "--skip-git-repo-check", "--json", "-o", lastFile];
+    const approval: Approval = opts.approval ?? "never";
+    const args = ["exec", "-s", sandbox, "-c", `approval_policy="${approval}"`, "--skip-git-repo-check", "--json", "-o", lastFile];
     if (cfg.server_url) args.push("--remote", cfg.server_url);
     const model = opts.model?.trim() || cfg.model;
     if (model) args.push("-m", model);
@@ -321,6 +340,9 @@ export async function apply(ctx: Context) {
     }
 
     meta.pid = proc.pid;
+    // 立刻落盘一次：磁盘那份只在起手和结束时各写一次，中间不留 pid 的话，
+    // 外面读它的人没法判断这次是还在跑还是已经崩了。
+    await writeMeta(dir, meta);
     // 输出落到文件，不留在内存里 —— 一次跑下来事件流几百 KB。
     const { createWriteStream } = await import("node:fs");
     const so = createWriteStream(outFile, { flags: "a" });
@@ -414,6 +436,7 @@ export async function apply(ctx: Context) {
       properties: {
         prompt: { type: "string", description: "要它做什么" },
         sandbox: { type: "string", description: "read-only（只能读，默认）或 workspace-write（能改文件）" },
+        approval: { type: "string", description: "审批策略：never（默认，非交互必须）/ on-request / on-failure / untrusted" },
         cwd: { type: "string", description: "工作目录，省略用插件默认的 data/work" },
         resume: { type: "string", description: "接一条已有线程的 uuid" },
         model: { type: "string", description: "指定模型，省略用 Codex 自己的配置" },
@@ -425,9 +448,13 @@ export async function apply(ctx: Context) {
       const prompt = String(args?.prompt ?? "").trim();
       if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
       const sandbox: Sandbox = args?.sandbox === "workspace-write" ? "workspace-write" : undefined as any;
+      const ap = String(args?.approval ?? "").trim();
+      const approval: Approval | undefined =
+        ap === "never" || ap === "on-request" || ap === "on-failure" || ap === "untrusted" ? ap : undefined;
       const r = await start({
         prompt,
         sandbox,
+        approval,
         cwd: typeof args?.cwd === "string" ? args.cwd : undefined,
         resume: typeof args?.resume === "string" ? args.resume.trim() : undefined,
         model: typeof args?.model === "string" ? args.model : undefined,
@@ -708,21 +735,24 @@ export async function apply(ctx: Context) {
       await reload();
       const prompt = String(args?.prompt ?? "").trim();
       if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
-      const use: MarvisConfig = {
-        ...cfg.marvis,
-        conversation_id:
-          typeof args?.conversation_id === "string" && args.conversation_id.trim()
-            ? args.conversation_id.trim()
-            : cfg.marvis.conversation_id,
-      };
-      const t = Number(args?.timeout_seconds);
-      if (t > 0) use.timeout_seconds = Math.min(300, Math.floor(t));
-      const r = await marvisAsk(use, prompt);
-      if (r.ok && r.version && r.version !== cfg.marvis.version_seen) {
-        cfg = { ...cfg, marvis: { ...cfg.marvis, version_seen: r.version } };
-        try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
-      }
-      return JSON.stringify(r);
+      const live = await liveBegin("marvis", prompt);
+      try {
+        const use: MarvisConfig = {
+          ...cfg.marvis,
+          conversation_id:
+            typeof args?.conversation_id === "string" && args.conversation_id.trim()
+              ? args.conversation_id.trim()
+              : cfg.marvis.conversation_id,
+        };
+        const t = Number(args?.timeout_seconds);
+        if (t > 0) use.timeout_seconds = Math.min(300, Math.floor(t));
+        const r = await marvisAsk(use, prompt);
+        if (r.ok && r.version && r.version !== cfg.marvis.version_seen) {
+          cfg = { ...cfg, marvis: { ...cfg.marvis, version_seen: r.version } };
+          try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
+        }
+        return JSON.stringify(r);
+      } finally { await liveEnd(live); }
     },
   });
 
@@ -756,16 +786,19 @@ export async function apply(ctx: Context) {
       await reload();
       const prompt = String(args?.prompt ?? "").trim();
       if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
-      const use: AntigravityConfig = { ...cfg.antigravity };
-      if (typeof args?.model === "string" && args.model.trim()) use.model = args.model.trim();
-      const t = Number(args?.timeout_seconds);
-      if (t > 0) use.timeout_seconds = Math.min(1800, Math.floor(t));
-      const r = await antigravityAsk(use, prompt);
-      if (r.ok && r.version && r.version !== cfg.antigravity.version_seen) {
-        cfg = { ...cfg, antigravity: { ...cfg.antigravity, version_seen: r.version } };
-        try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
-      }
-      return JSON.stringify(r);
+      const live = await liveBegin("antigravity", prompt);
+      try {
+        const use: AntigravityConfig = { ...cfg.antigravity };
+        if (typeof args?.model === "string" && args.model.trim()) use.model = args.model.trim();
+        const t = Number(args?.timeout_seconds);
+        if (t > 0) use.timeout_seconds = Math.min(1800, Math.floor(t));
+        const r = await antigravityAsk(use, prompt);
+        if (r.ok && r.version && r.version !== cfg.antigravity.version_seen) {
+          cfg = { ...cfg, antigravity: { ...cfg.antigravity, version_seen: r.version } };
+          try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
+        }
+        return JSON.stringify(r);
+      } finally { await liveEnd(live); }
     },
   });
 
