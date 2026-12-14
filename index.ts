@@ -1162,7 +1162,7 @@ if($("wbcheck"))$("wbcheck").onclick=wbload;
 const wbshowUrl=(j)=>{
   const box=$("wburl");if(!box)return;
   if(!j||!j.url){box.innerHTML=j&&j.error?("起不来："+j.error):"登录页没在跑。";return;}
-  box.innerHTML="登录页：<a href=\""+j.url+"\" target=\"_blank\" rel=\"noreferrer\">"+j.url.replace(/\?password=.*/,"?password=…")+"</a>"
+  box.innerHTML="登录页：<a href='" + j.url + "' target='_blank' rel='noreferrer'>" + j.url.replace(/[?]password=.*/, "?password=…") + "</a>"
     +"<br>密码 <code>"+(j.password||"?")+"</code>（链接里已经带了，一般不用手抄）"
     +"<br>登录完回来点「试一句」。";
 };
