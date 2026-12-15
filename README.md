@@ -5,6 +5,7 @@
 | 目录 | 页面 | 工具 | 其他数据 |
 |---|---|---|---|
 | `sub/codex` | `/plugins/agents/codex/` | 见下方 Codex 工具表 | `data/runs/` 和 `data/work/` |
+| `sub/dsh` | `/plugins/agents/dsh/` | `dsh_status`、`dsh_run` | `data/runs/` 和 `data/work/` |
 | `sub/marvis` | `/plugins/agents/marvis/` | `marvis_status`、`marvis_run` | `data/live/` 临时登记 |
 | `sub/antigravity` | `/plugins/agents/antigravity/` | `antigravity_status`、`antigravity_run` | `data/live/` 临时登记 |
 | `sub/workbuddy` | `/plugins/agents/workbuddy/` | 仅页面操作 | `data/` 内的登录服务日志、PID 和脚本 |
@@ -46,6 +47,22 @@ exe 路径带版本号（26.1117 → 26.1120），写死会烂，所以从 `Get-
 | `codex_stop` | ask | 停掉一次在跑的 |
 
 `codex_run` 收 `prompt` / `sandbox` / `cwd` / `resume` / `model`。`resume` 填一条线程 uuid 就能接着那条聊。
+
+
+## DSH
+
+DeepSeek Harness 的 headless CLI（`D:\DSH\DeepSeek Harness.exe` + `--expose-internals <cli.js> --profile headless`）。任务文本走 stdin，输出用 `--json` 事件流；退出码 0 且 `final.reason.kind === "completed"` 才算成功。模型和推理强度默认用 profile 自己那份；设置里填了模型/思考程度会生成一份 `--patch`（`agent-default-model`）传进去。
+
+| 工具 | 危险 | 干什么 |
+|---|---|---|
+| `dsh_status` | safe | exe / cli 找没找到、版本、当前权限档和模型、最近几次 |
+| `dsh_run` | ask | 跑一件任务，同步等结果；传 `session_id` 续上一次会话 |
+
+三点要知道：只在本机装好 DSH 才有用（没装就在设置里改 exe 路径）；凭据失效时回的是 `ACCOUNT_SIGN_IN_REQUIRED` / `ACCOUNT_TOKEN_INVALID`，去桌面版重新登录；每次调用都会在 `~/.dsh/sessions` 留文件，不会自动清。
+
+## 页面
+
+父插件页 `/plugins/agents/` 是总览：每个子插件一张卡（版本、说明、最近一次）。五个子插件页都是「运行 / 设置」两页签：运行页有状态、试一句、最近几次，设置页保存到各自的 `data/config.json`。最近几次记在各自的 `data/runs/`（codex 是每次一个目录，其余是 `<id>.json`）。
 
 ## 会话在哪，以及为什么界面里看不到
 
@@ -96,5 +113,6 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 
 ## 版本
 
+- 0.4.x — 拆成父子插件：父页总览、各子插件「运行 / 设置」两页签与最近几次、新增 `sub/dsh`
 - 0.3.x — 并向 `marvis_run`（同步等答案）与 WorkBuddy 登录页，同一层壳换后端
 - 0.2.x — 本地库、代理注入、gh007 修正

@@ -3,7 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import type { Context } from "whalelife";
-import { mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { antigravityAsk, antigravityStatus, normalizeAntigravity as normalize } from "./antigravity.ts";
@@ -27,6 +27,45 @@ async function liveEnd(id: string) {
   try { await rm(join(LIVE, id + ".json"), { force: true }); } catch { /* 同上 */ }
 }
 
+const RUNS = join(DATA, "runs");
+const RUN_KEEP = 30;
+function runId(t: number): string {
+  const d = new Date(t);
+  const p = (x: number) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${Math.random().toString(36).slice(2, 6)}`;
+}
+/** 记一条运行记录到 data/runs/<id>.json，只留最近 RUN_KEEP 条。记不上不影响这次结果。 */
+async function recordRun(prompt: string, r: any, started: number) {
+  const ended = Date.now();
+  const rec: any = {
+    id: runId(started),
+    started,
+    ended,
+    seconds: Number(((ended - started) / 1000).toFixed(1)),
+    ok: !!r?.ok,
+    prompt: String(prompt ?? "").slice(0, 500),
+    text: String(r?.text ?? r?.answer ?? "").slice(0, 2000),
+    error: r?.ok ? undefined : String(r?.error ?? "").slice(0, 500),
+    conversation_id: r?.conversation_id ?? undefined,
+  };
+  try {
+    await mkdir(RUNS, { recursive: true });
+    await writeFile(join(RUNS, rec.id + ".json"), JSON.stringify(rec, null, 2), "utf8");
+    const names = (await readdir(RUNS)).filter((n) => n.endsWith(".json")).sort();
+    for (const n of names.slice(0, Math.max(0, names.length - RUN_KEEP))) await rm(join(RUNS, n), { force: true });
+  } catch { /* 记不上不影响这次结果 */ }
+}
+async function listRuns(limit: number): Promise<any[]> {
+  const out: any[] = [];
+  try {
+    const names = (await readdir(RUNS)).filter((n) => n.endsWith(".json")).sort().reverse().slice(0, limit);
+    for (const n of names) {
+      try { out.push(JSON.parse(await readFile(join(RUNS, n), "utf8"))); } catch { /* 坏一条跳过 */ }
+    }
+  } catch { /* 还没跑过 */ }
+  return out;
+}
+
 export async function apply(ctx: Context) {
   let cfg: Config = normalize(null);
   const reload = async () => {
@@ -45,7 +84,9 @@ export async function apply(ctx: Context) {
       if (typeof args?.model === "string" && args.model.trim()) use.model = args.model.trim();
       const t = Number(args?.timeout_seconds);
       if (t > 0) use.timeout_seconds = Math.min(1800, Math.floor(t));
+      const t0 = Date.now();
       const r = await antigravityAsk(use, prompt);
+      await recordRun(prompt, r, t0);
       if (r.ok && r.version && r.version !== cfg.version_seen) {
         cfg = { ...cfg, version_seen: r.version };
         try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
@@ -138,6 +179,12 @@ export async function apply(ctx: Context) {
     res.end(JSON.stringify(body));
   });
 
+  ctx.web.api("/plugins/agents/antigravity/runs", async (_req: any, res: any) => {
+    const items = await listRuns(12);
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify({ ok: true, items }));
+  });
+
   ctx.web.page(
     "/plugins/agents/antigravity/",
     async (_req: any, res: any) => {
@@ -148,10 +195,14 @@ export async function apply(ctx: Context) {
 <title>无头 Antigravity</title><link rel="stylesheet" href="/ui/styles.css"></head><body>
 <div class="panel">
 <div class="panel-header">
-  <strong>无头 Antigravity</strong>
+  <div class="tabs" id="tabs">
+    <button class="tab active" data-pg="run">运行</button>
+    <button class="tab" data-pg="setup">设置</button>
+  </div>
   <span id="msg"></span>
 </div>
 <div class="panel-body">
+<section class="pg" id="pg-run">
   <fieldset><legend>Antigravity 后端</legend>
     <p class="hint" id="aginfo">读取中…</p>
     <button id="agcheck" type="button">查一次</button>
@@ -161,6 +212,11 @@ export async function apply(ctx: Context) {
     <button id="agrun" type="button">发</button>
     <div id="agout" class="hint" style="white-space:pre-wrap"></div>
   </fieldset>
+  <fieldset><legend>最近几次</legend>
+    <div id="runs" class="hint">读取中…</div>
+  </fieldset>
+</section>
+<section class="pg" id="pg-setup" hidden>
   <fieldset><legend>设置</legend>
     <label for="install_dir">安装目录</label>
     <input id="install_dir" type="text" value="${esc(cfg.install_dir)}">
@@ -177,11 +233,17 @@ export async function apply(ctx: Context) {
     <p class="hint">上次连通的版本为 ${esc(cfg.version_seen || "（还没连过）")}</p>
   </fieldset>
   <button id="save">保存</button>
+</section>
 </div>
 </div>
 <script>
 const $=(id)=>document.getElementById(id);
-const msg=(t,c)=>{const el=$("msg");el.textContent=t;el.style.color=c||"#0a6";setTimeout(()=>{if(el.textContent===t)el.textContent=""},3000);};
+const msg=(t,c)=>{const el=$("msg");el.textContent=t;el.style.color=c||"#0a6";setTimeout(()=>{if(el.textContent===t)el.textContent="";},3000);};
+const esc=(s)=>String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("active",x===b));
+  document.querySelectorAll(".pg").forEach(s=>s.hidden=(s.id!=="pg-"+b.dataset.pg));
+});
 $("save").onclick=async()=>{
   const body={
     install_dir:$("install_dir").value,address:$("address").value,csrf_token:$("csrf_token").value,
@@ -206,6 +268,7 @@ async function agrun(){
     agshow(j.ok?((j.seconds?"("+j.seconds+"s) ":"")+j.answer):("失败："+(j.error||"未知")));
   }catch(e){agshow("失败："+e);}
   finally{b.disabled=false;}
+  agload(); agRuns();
 }
 async function agload(){
   const el=$("aginfo");
@@ -219,9 +282,20 @@ async function agload(){
       +" · 会话数 "+(j.conversations??"未知");
   }catch(e){el.textContent="读不到："+e;}
 }
+async function agRuns(){
+  const box=$("runs");
+  try{
+    const r=await fetch("/plugins/agents/antigravity/runs",{method:"POST"});
+    const j=await r.json();
+    if(!j.ok){box.textContent="读取失败";return;}
+    if(!j.items.length){box.textContent="还没有跑过。";return;}
+    box.innerHTML=j.items.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+(x.ok?"完成":"失败")+' · '+x.seconds+' 秒'+(x.conversation_id?' · 对话 '+esc(String(x.conversation_id).slice(0,8)):"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'+(x.text?'<div style="margin-top:4px">'+esc(String(x.text).slice(0,300))+'</div>':"")+(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,300))+'</div>':"")+'</div>').join("");
+  }catch(e){box.textContent="读取失败："+e;}
+}
 $("agcheck").onclick=agload;
 $("agrun").onclick=agrun;
 agload();
+agRuns();
 </script></body></html>`);
     },
     { title: "无头 Antigravity", settings: true },

@@ -1,0 +1,327 @@
+/*! Copyright (c) 2026 iinukami and contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import type { Context } from "whalelife";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { dshRun, dshStatus, normalizeDsh, writeDshPatch } from "./dsh.ts";
+import type { DshConfig as Config, DshPermission } from "./dsh.ts";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const DATA = join(HERE, "data");
+const WORK = join(DATA, "work");
+/** 同步等结果的派活（和 marvis / antigravity 一样）的临时登记：起手写一条，结束删掉。
+ *  thinking-space 的「状态记录」读这个目录，才知道 DSH 正在处理。 */
+const LIVE = join(DATA, "live");
+let liveSeq = 0;
+async function liveBegin(kind: string, title: string): Promise<string> {
+  const id = kind + "-" + Date.now() + "-" + ++liveSeq;
+  try {
+    await mkdir(LIVE, { recursive: true });
+    await writeFile(join(LIVE, id + ".json"), JSON.stringify({ id, kind, title: String(title ?? "").slice(0, 120), started: Date.now() }), "utf8");
+  } catch { /* 登记不上不影响干活 */ }
+  return id;
+}
+async function liveEnd(id: string) {
+  try { await rm(join(LIVE, id + ".json"), { force: true }); } catch { /* 同上 */ }
+}
+
+const RUNS = join(DATA, "runs");
+const RUN_KEEP = 30;
+function runId(t: number): string {
+  const d = new Date(t);
+  const p = (x: number) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${Math.random().toString(36).slice(2, 6)}`;
+}
+/** 记一条运行记录到 data/runs/<id>.json，只留最近 RUN_KEEP 条。记不上不影响这次结果。 */
+async function recordRun(prompt: string, r: any, started: number) {
+  const ended = Date.now();
+  const rec: any = {
+    id: runId(started),
+    started,
+    ended,
+    seconds: Number(((ended - started) / 1000).toFixed(1)),
+    ok: !!r?.ok,
+    prompt: String(prompt ?? "").slice(0, 500),
+    text: String(r?.text ?? "").slice(0, 2000),
+    error: r?.ok ? undefined : String(r?.error ?? "").slice(0, 500),
+    session_id: r?.sessionId ?? undefined,
+  };
+  try {
+    await mkdir(RUNS, { recursive: true });
+    await writeFile(join(RUNS, rec.id + ".json"), JSON.stringify(rec, null, 2), "utf8");
+    const names = (await readdir(RUNS)).filter((n) => n.endsWith(".json")).sort();
+    for (const n of names.slice(0, Math.max(0, names.length - RUN_KEEP))) await rm(join(RUNS, n), { force: true });
+  } catch { /* 记不上不影响这次结果 */ }
+}
+async function listRuns(limit: number): Promise<any[]> {
+  const out: any[] = [];
+  try {
+    const names = (await readdir(RUNS)).filter((n) => n.endsWith(".json")).sort().reverse().slice(0, limit);
+    for (const n of names) {
+      try { out.push(JSON.parse(await readFile(join(RUNS, n), "utf8"))); } catch { /* 坏一条跳过 */ }
+    }
+  } catch { /* 还没跑过 */ }
+  return out;
+}
+
+const PERMS: DshPermission[] = ["read-only", "workspace-write", "danger-full-access"];
+
+export async function apply(ctx: Context) {
+  let cfg: Config = normalizeDsh(null);
+  const reload = async () => {
+    try {
+      cfg = normalizeDsh(await ctx.config.read<Partial<Config>>("config.json"));
+    } catch {
+      cfg = normalizeDsh(null);
+    }
+  };
+  await reload();
+  await mkdir(WORK, { recursive: true });
+
+  const doRun = async (prompt: string, opts: any) => {
+    const live = await liveBegin("dsh", prompt);
+    const t0 = Date.now();
+    try {
+      const cwd = typeof opts?.cwd === "string" && opts.cwd.trim() ? opts.cwd.trim() : (cfg.default_cwd || WORK);
+      try { await mkdir(cwd, { recursive: true }); } catch { /* 目录建不了就交给 spawn 报错 */ }
+      const patchFile = await writeDshPatch(cfg, DATA).catch(() => "");
+      const t = Number(opts?.timeout_seconds);
+      const r = await dshRun(cfg, {
+        task: prompt,
+        cwd,
+        sessionId: typeof opts?.session_id === "string" && opts.session_id.trim() ? opts.session_id.trim() : undefined,
+        permissionMode: PERMS.includes(opts?.permission_mode) ? opts.permission_mode : cfg.permission_mode,
+        timeoutSeconds: t > 0 ? Math.min(3600, Math.floor(t)) : cfg.timeout_seconds,
+        patchFile: patchFile || undefined,
+      });
+      await recordRun(prompt, r, t0);
+      return r;
+    } finally {
+      await liveEnd(live);
+    }
+  };
+
+  ctx.tools.register({
+    name: "dsh_status",
+    description:
+      "看无头 DSH 的状态：DeepSeek Harness 的 exe 和 headless CLI 找没找到、版本、当前默认权限档/模型/思考程度，以及最近几次运行记录。不派活，只查看。",
+    schema: { type: "object", properties: {} },
+    danger: "safe",
+    run: async () => {
+      await reload();
+      const st = dshStatus(cfg);
+      const runs = await listRuns(5);
+      return JSON.stringify({ ok: st.ok, ...st, recent: runs.map((r) => ({ id: r.id, ok: r.ok, seconds: r.seconds, prompt: r.prompt })) });
+    },
+  });
+
+  ctx.tools.register({
+    name: "dsh_run",
+    description:
+      "把一件任务交给 DSH（DeepSeek Harness）的 headless CLI 跑，同步等结果回来。用桌面版保存的 DeepSeek 账号额度，不占这边上下文。传 session_id 可以接着上一次会话继续。",
+    schema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "要它做什么" },
+        session_id: { type: "string", description: "接一条已有会话（上次回执里的 session_id），省略则新开" },
+        cwd: { type: "string", description: "工作目录，省略用设置的默认目录" },
+        permission_mode: { type: "string", description: "read-only / workspace-write / danger-full-access，省略用设置里的" },
+        timeout_seconds: { type: "integer", description: "最多等几秒，省略按设置的" },
+      },
+      required: ["prompt"],
+    },
+    danger: "ask",
+    run: async (args: any) => {
+      await reload();
+      const prompt = String(args?.prompt ?? args?.task ?? "").trim();
+      if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
+      return JSON.stringify(await doRun(prompt, args));
+    },
+  });
+
+  ctx.web.api("/plugins/agents/dsh/save", async (req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const patch = raw.trim() ? JSON.parse(raw) : {};
+      const merged = normalizeDsh({ ...cfg, ...patch });
+      await ctx.config.save("config.json", merged);
+      cfg = merged;
+      return reply(200, { ok: true, ...merged });
+    } catch (error: any) {
+      return reply(400, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/agents/dsh/status", async (_req: any, res: any) => {
+    await reload();
+    let body: any;
+    try {
+      body = dshStatus(cfg);
+    } catch (error: any) {
+      body = { ok: false, error: error?.message ?? String(error) };
+    }
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  });
+
+  ctx.web.api("/plugins/agents/dsh/run", async (req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      await reload();
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.trim() ? JSON.parse(raw) : {};
+      const prompt = String(body?.prompt ?? body?.task ?? "").trim();
+      if (!prompt) return reply(400, { ok: false, error: "prompt 不能为空" });
+      return reply(200, await doRun(prompt, body));
+    } catch (error: any) {
+      return reply(500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/agents/dsh/runs", async (_req: any, res: any) => {
+    const items = await listRuns(12);
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify({ ok: true, items }));
+  });
+
+  ctx.web.page(
+    "/plugins/agents/dsh/",
+    async (_req: any, res: any) => {
+      await reload();
+      const esc = (s: string) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>无头 DSH</title><link rel="stylesheet" href="/ui/styles.css"></head><body>
+<div class="panel">
+<div class="panel-header">
+  <div class="tabs" id="tabs">
+    <button class="tab active" data-pg="run">运行</button>
+    <button class="tab" data-pg="setup">设置</button>
+  </div>
+  <span id="msg"></span>
+</div>
+<div class="panel-body">
+<section class="pg" id="pg-run">
+  <fieldset><legend>DSH 后端</legend>
+    <p class="hint">DeepSeek Harness 自带的 headless CLI：一句任务进、最终回答出。用桌面版已登录的 DeepSeek 账号额度。它能续会话（session_id）。</p>
+    <p class="hint" id="dsinfo">读取中…</p>
+    <button id="dscheck" type="button">查一次</button>
+  </fieldset>
+  <fieldset><legend>试一句</legend>
+    <input id="dsprompt" type="text" placeholder="比如：只回两个字：收到">
+    <button id="dsrun" type="button">发</button>
+    <div id="dsout" class="hint" style="white-space:pre-wrap"></div>
+  </fieldset>
+  <fieldset><legend>最近几次</legend>
+    <div id="runs" class="hint">读取中…</div>
+  </fieldset>
+</section>
+<section class="pg" id="pg-setup" hidden>
+  <fieldset><legend>DSH</legend>
+    <label for="dsexe">DeepSeek Harness.exe 路径</label>
+    <input id="dsexe" type="text" value="${esc(cfg.dsh_exe)}" placeholder="D:\\DSH\\DeepSeek Harness.exe">
+    <label for="dscli">cli.js 路径（留空自动推）</label>
+    <input id="dscli" type="text" value="${esc(cfg.cli_js)}" placeholder="留空 = <exe 目录>\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js">
+    <label for="dscwd">默认工作目录（留空用 data/work）</label>
+    <input id="dscwd" type="text" value="${esc(cfg.default_cwd)}">
+    <div class="row">
+      <div><label for="dsperm">权限档（--permission-mode）</label>
+        <select id="dsperm">
+          <option value="read-only" ${cfg.permission_mode === "read-only" ? "selected" : ""}>read-only</option>
+          <option value="workspace-write" ${cfg.permission_mode === "workspace-write" ? "selected" : ""}>workspace-write</option>
+          <option value="danger-full-access" ${cfg.permission_mode === "danger-full-access" ? "selected" : ""}>danger-full-access</option>
+        </select>
+      </div>
+      <div><label for="dstimeout">最多等（秒）</label><input id="dstimeout" type="number" min="5" max="3600" value="${cfg.timeout_seconds}"></div>
+    </div>
+    <p class="hint">权限档只对 workspace-write 有意义地放开文件写入；approval-policy 固定 never（headless 没人可批）。danger-full-access 会放开命令与文件系统限制。</p>
+    <label for="dsmodel">模型（留空用 profile 里的）</label>
+    <input id="dsmodel" type="text" value="${esc(cfg.model)}" placeholder="deepseek-flash">
+    <label for="dsreason">思考程度（留空同上）</label>
+    <input id="dsreason" type="text" value="${esc(cfg.reasoning)}" placeholder="low / medium / high">
+    <label for="dsprovider">模型路由 provider（配合上面两项生成 --patch）</label>
+    <input id="dsprovider" type="text" value="${esc(cfg.provider)}" placeholder="deepseek-account">
+    <p class="hint">模型和思考程度都不填就不传 --patch，用 DSH profile 自己的默认（本机是 deepseek-account / deepseek-flash / low）。</p>
+  </fieldset>
+  <button id="save">保存</button>
+</section>
+</div>
+</div>
+<script>
+const $=(id)=>document.getElementById(id);
+const msg=(t,c)=>{const el=$("msg");el.textContent=t;el.style.color=c||"#0a6";setTimeout(()=>{if(el.textContent===t)el.textContent="";},3000);};
+const esc=(s)=>String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("active",x===b));
+  document.querySelectorAll(".pg").forEach(s=>s.hidden=(s.id!=="pg-"+b.dataset.pg));
+});
+$("save").onclick=async()=>{
+  const body={dsh_exe:$("dsexe").value,cli_js:$("dscli").value,default_cwd:$("dscwd").value,
+    permission_mode:$("dsperm").value,timeout_seconds:Number($("dstimeout").value),
+    model:$("dsmodel").value,reasoning:$("dsreason").value,provider:$("dsprovider").value};
+  $("save").disabled=true;
+  try{
+    const r=await fetch("/plugins/agents/dsh/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const j=await r.json();
+    j.ok?msg("已保存"):msg("保存失败："+(j.error||"未知"),"#c00");
+  }catch(e){msg("保存失败："+e,"#c00");}
+  finally{$("save").disabled=false;}
+};
+function dsshow(t){const el=$("dsout");if(el)el.textContent=t;}
+async function dsload(){
+  const el=$("dsinfo");
+  el.textContent="读取中…";
+  try{
+    const r=await fetch("/plugins/agents/dsh/status",{method:"POST"});
+    const j=await r.json();
+    el.textContent=(j.ok?"就绪":"没就绪")+(j.version?" · 版本 "+j.version:"")
+      +(j.ok?"":" · exe "+(j.exe_exists?"有":"缺")+" / cli "+(j.cli_exists?"有":"缺"))
+      +" · 权限 "+j.permission_mode
+      +" · 模型 "+(j.model||"（profile 默认）")+(j.reasoning?" / "+j.reasoning:"");
+  }catch(e){el.textContent="读不到："+e;}
+}
+async function dsrun(){
+  const p=$("dsprompt").value.trim();
+  if(!p){dsshow("先写一句");return;}
+  const b=$("dsrun");b.disabled=true;dsshow("等它说…（DSH 可能要几十秒）");
+  try{
+    const r=await fetch("/plugins/agents/dsh/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt:p})});
+    const j=await r.json();
+    dsshow(j.ok?((j.seconds?"("+j.seconds+"s) ":"")+(j.text||"")+(j.sessionId?"\\n会话 "+j.sessionId:"")):("失败："+(j.error||"未知")));
+  }catch(e){dsshow("失败："+e);}
+  finally{b.disabled=false;}
+  dsload(); dsRuns();
+}
+async function dsRuns(){
+  const box=$("runs");
+  try{
+    const r=await fetch("/plugins/agents/dsh/runs",{method:"POST"});
+    const j=await r.json();
+    if(!j.ok){box.textContent="读取失败";return;}
+    if(!j.items.length){box.textContent="还没有跑过。";return;}
+    box.innerHTML=j.items.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+(x.ok?"完成":"失败")+' · '+x.seconds+' 秒'+(x.session_id?' · 会话 '+esc(String(x.session_id).slice(0,18)):"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'+(x.text?'<div style="margin-top:4px">'+esc(String(x.text).slice(0,300))+'</div>':"")+(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,300))+'</div>':"")+'</div>').join("");
+  }catch(e){box.textContent="读取失败："+e;}
+}
+$("dscheck").onclick=dsload;
+$("dsrun").onclick=dsrun;
+dsload();
+dsRuns();
+</script></body></html>`);
+    },
+    { title: "无头 DSH", settings: true },
+  );
+}

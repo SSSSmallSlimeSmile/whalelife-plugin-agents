@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import type { Context } from "whalelife";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { workbuddyStatus, workbuddyProbe, normalizeWorkBuddy as normalize } from "./workbuddy.ts";
@@ -11,6 +12,45 @@ import { workbuddyServeStart, workbuddyServeStatus, workbuddyServeStop } from ".
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
+
+const RUNS = join(DATA, "runs");
+const RUN_KEEP = 30;
+function runId(t: number): string {
+  const d = new Date(t);
+  const p = (x: number) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${Math.random().toString(36).slice(2, 6)}`;
+}
+/** 记一条运行记录到 data/runs/<id>.json，只留最近 RUN_KEEP 条。记不上不影响这次结果。 */
+async function recordRun(prompt: string, r: any, started: number) {
+  const ended = Date.now();
+  const rec: any = {
+    id: runId(started),
+    started,
+    ended,
+    seconds: Number(((ended - started) / 1000).toFixed(1)),
+    ok: !!r?.ok,
+    prompt: String(prompt ?? "").slice(0, 500),
+    text: String(r?.text ?? r?.answer ?? "").slice(0, 2000),
+    error: r?.ok ? undefined : String(r?.error ?? "").slice(0, 500),
+    conversation_id: r?.conversation_id ?? undefined,
+  };
+  try {
+    await mkdir(RUNS, { recursive: true });
+    await writeFile(join(RUNS, rec.id + ".json"), JSON.stringify(rec, null, 2), "utf8");
+    const names = (await readdir(RUNS)).filter((n) => n.endsWith(".json")).sort();
+    for (const n of names.slice(0, Math.max(0, names.length - RUN_KEEP))) await rm(join(RUNS, n), { force: true });
+  } catch { /* 记不上不影响这次结果 */ }
+}
+async function listRuns(limit: number): Promise<any[]> {
+  const out: any[] = [];
+  try {
+    const names = (await readdir(RUNS)).filter((n) => n.endsWith(".json")).sort().reverse().slice(0, limit);
+    for (const n of names) {
+      try { out.push(JSON.parse(await readFile(join(RUNS, n), "utf8"))); } catch { /* 坏一条跳过 */ }
+    }
+  } catch { /* 还没跑过 */ }
+  return out;
+}
 
 export async function apply(ctx: Context) {
   let cfg: Config = normalize(null);
@@ -57,7 +97,9 @@ export async function apply(ctx: Context) {
       if (action === "status") return reply(200, await workbuddyStatus(cfg));
       if (action === "probe") {
         const prompt = String(body?.prompt ?? "回答两个字：收到").slice(0, 2000);
+        const t0 = Date.now();
         const r: any = await workbuddyProbe(cfg, prompt);
+        await recordRun(prompt, r, t0);
         if (r.ok && r.version && r.version !== cfg.version_seen) {
           cfg = { ...cfg, version_seen: r.version };
           try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响 */ }
@@ -80,6 +122,12 @@ export async function apply(ctx: Context) {
     }
   });
 
+  ctx.web.api("/plugins/agents/workbuddy/runs", async (_req: any, res: any) => {
+    const items = await listRuns(12);
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify({ ok: true, items }));
+  });
+
   ctx.web.page(
     "/plugins/agents/workbuddy/",
     async (_req: any, res: any) => {
@@ -90,11 +138,14 @@ export async function apply(ctx: Context) {
 <title>无头 WorkBuddy</title><link rel="stylesheet" href="/ui/styles.css"></head><body>
 <div class="panel">
 <div class="panel-header">
-  <strong>无头 WorkBuddy</strong>
+  <div class="tabs" id="tabs">
+    <button class="tab active" data-pg="run">运行</button>
+    <button class="tab" data-pg="setup">设置</button>
+  </div>
   <span id="msg"></span>
 </div>
 <div class="panel-body">
-<section class="pg" id="pg-workbuddy">
+<section class="pg" id="pg-run">
   <fieldset><legend>WorkBuddy（CodeBuddy CLI）</legend>
     <p class="hint">腾讯那个桌面 agent 自带的官方 CLI。<code>-p</code> 一句一问、标准事件流，用自己账号的额度。比 Marvis 那条抠 token 走私有 WebSocket 的路稳。</p>
     <p class="hint" id="wbinfo">读取中…</p>
@@ -111,7 +162,11 @@ export async function apply(ctx: Context) {
     <button id="wbprobe" type="button">发</button>
     <div id="wbout" class="hint"></div>
   </fieldset>
+  <fieldset><legend>最近几次</legend>
+    <div id="runs" class="hint">读取中…</div>
+  </fieldset>
 </section>
+<section class="pg" id="pg-setup" hidden>
   <fieldset><legend>WorkBuddy</legend>
     <label for="wbhome">安装根目录</label>
     <input id="wbhome" type="text" value="${esc(cfg.home)}" placeholder="D:\\WorkBuddy">
@@ -126,11 +181,17 @@ export async function apply(ctx: Context) {
     <p class="hint">上次验通的版本：${esc(cfg.version_seen || "（还没连过）")}。对不上说明它升级过。</p>
   </fieldset>
   <button id="save">保存</button>
+</section>
 </div>
 </div>
 <script>
 const $=(id)=>document.getElementById(id);
-const msg=(t,c)=>{const el=$("msg");el.textContent=t;el.style.color=c||"#0a6";setTimeout(()=>{if(el.textContent===t)el.textContent=""},3000);};
+const msg=(t,c)=>{const el=$("msg");el.textContent=t;el.style.color=c||"#0a6";setTimeout(()=>{if(el.textContent===t)el.textContent="";},3000);};
+const esc=(s)=>String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("active",x===b));
+  document.querySelectorAll(".pg").forEach(s=>s.hidden=(s.id!=="pg-"+b.dataset.pg));
+});
 $("save").onclick=async()=>{
   const body={home:$("wbhome").value,node_exe:$("wbnode").value,cli_js:$("wbcli").value,port:Number($("wbport").value)};
   $("save").disabled=true;
@@ -156,7 +217,7 @@ if($("wbcheck"))$("wbcheck").onclick=wbload;
 const wbshowUrl=(j)=>{
   const box=$("wburl");if(!box)return;
   if(!j||!j.url){box.innerHTML=j&&j.error?("起不来："+j.error):"登录页没在跑。";return;}
-  box.innerHTML="登录页：<a href='" + j.url + "' target='_blank' rel='noreferrer'>" + j.url.replace(/[?]password=.*/, "?password=…") + "</a>"
+  box.innerHTML="登录页：<a href='"+j.url+"' target='_blank' rel='noreferrer'>"+j.url.replace(/[?]password=.*/,"?password=…")+"</a>"
     +"<br>密码 <code>"+(j.password||"?")+"</code>（链接里已经带了，一般不用手抄）"
     +"<br>登录完回来点「试一句」。";
 };
@@ -175,8 +236,20 @@ if($("wbprobe"))$("wbprobe").onclick=async()=>{
   $("wbprobe").disabled=true;wbshow("等它说…（最多两分钟）");
   try{const j=await wbpost({action:"probe",prompt:p});wbshow(j.ok?((j.seconds?"("+j.seconds+"s) ":"")+j.text):("失败："+(j.error||"未知")));}
   catch(e){wbshow("失败："+e);}finally{$("wbprobe").disabled=false;}
+  wbload(); wbRuns();
 };
-if($("pg-workbuddy"))wbload();
+async function wbRuns(){
+  const box=$("runs");
+  try{
+    const r=await fetch("/plugins/agents/workbuddy/runs",{method:"POST"});
+    const j=await r.json();
+    if(!j.ok){box.textContent="读取失败";return;}
+    if(!j.items.length){box.textContent="还没有跑过。";return;}
+    box.innerHTML=j.items.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+(x.ok?"完成":"失败")+' · '+x.seconds+' 秒<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'+(x.text?'<div style="margin-top:4px">'+esc(String(x.text).slice(0,300))+'</div>':"")+(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,300))+'</div>':"")+'</div>').join("");
+  }catch(e){box.textContent="读取失败："+e;}
+}
+wbload();
+wbRuns();
 </script></body></html>`);
     },
     { title: "无头 WorkBuddy", settings: true },
