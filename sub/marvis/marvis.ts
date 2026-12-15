@@ -161,18 +161,60 @@ function logCandidates(appDir: string): string[] {
 
 export type TokenHit = { token: string; port: number; from: string };
 
+const TOKEN_LINE = /ai_starter\|app\|.*(?:AiStarter_GetGatewayToken_|AiStarter_AddGatewayTokenListener|\[AiStarter\.GetGatewayToken\])/;
+const TOKEN_VALUE = /\\?"token\\?"\s*:\s*\\?"([0-9a-fA-F][0-9a-fA-F-]{7,})\\?"/;
+const TOKEN_PORT = /\\?"port\\?"\s*:\s*(\d{2,5})/;
+
+/**
+ * 在一份日志里从尾往前找「真正的」gateway token 行。
+ *
+ * 只认 app 侧那两行 —— AiStarter_GetGatewayToken / AiStarter_AddGatewayTokenListener
+ * （行里带 ai_starter|app|）。聊天流式内容里也会出现 "token":"…" 这种字面量
+ * （回答里引用 token 举例时就写过），不看标记会捞到那句里的旧值，握手直接 401。
+ */
+async function findTokenInFile(path: string, chunk = 512 * 1024, maxBytes = 64 * 1024 * 1024): Promise<TokenHit | null> {
+  const overlap = 8192;
+  try {
+    const fh = await fsp.open(path, "r");
+    try {
+      const st = await fh.stat();
+      let end = st.size;
+      const floor = Math.max(0, st.size - maxBytes);
+      while (end > floor) {
+        const start = Math.max(floor, end - chunk);
+        const from = Math.max(floor, start - overlap);
+        const len = end - from;
+        if (len <= 0) break;
+        const buf = Buffer.alloc(len);
+        await fh.read(buf, 0, len, from);
+        const lines = buf.toString("utf8").split(/\r?\n/);
+        for (let i = lines.length - 1; i >= 0; i--) {
+          const line = lines[i];
+          if (!TOKEN_LINE.test(line)) continue;
+          const m = line.match(TOKEN_VALUE);
+          if (!m) continue;
+          const pm = line.match(TOKEN_PORT);
+          return { token: m[1], port: pm ? Number(pm[1]) : 10123, from: path };
+        }
+        end = start;
+      }
+      return null;
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 从日志里捞网关 token。取最后一次出现的那条 —— token 每次启动都变，
  * 旧的留着没用，拿最新的才连得上。
  */
 export async function findToken(appDir: string): Promise<TokenHit | null> {
   for (const file of logCandidates(appDir)) {
-    const seg = await scanFromEnd(file, "GetGatewayToken");
-    if (!seg) continue;
-    const m = seg.match(/\\?"token\\?"\s*:\s*\\?"([0-9A-Za-z_-]{8,})\\?"/);
-    if (!m) continue;
-    const pm = seg.match(/\\?"port\\?"\s*:\s*(\d{2,5})/);
-    return { token: m[1], port: pm ? Number(pm[1]) : 10123, from: file };
+    const hit = await findTokenInFile(file);
+    if (hit) return hit;
   }
   return null;
 }
