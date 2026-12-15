@@ -493,3 +493,45 @@ export async function marvisStatus(cfg: MarvisConfig): Promise<any> {
   }
   return out;
 }
+
+/** 列 Marvis 的会话列表。WS 的 conversations.list 实测支持 limit，回 total / has_more / next_cursor。 */
+export async function listConversations(
+  cfg: MarvisConfig,
+  limit = 30,
+): Promise<{ ok: boolean; items?: any[]; total?: number; has_more?: boolean; error?: string }> {
+  const inst = findInstall(cfg.install_dir);
+  if (!inst) return { ok: false, error: `没找到 Marvis 安装目录：${cfg.install_dir}` };
+  let token = cfg.token;
+  let port = cfg.port || 10123;
+  if (!token) {
+    const hit = await findToken(inst.appDir);
+    if (!hit) return { ok: false, error: "Marvis 没在跑吧——日志里找不到网关 token。先把 Marvis 打开。" };
+    token = hit.token;
+    port = cfg.port || hit.port;
+  }
+  let api: WsApi | null = null;
+  try {
+    api = await wsConnect(port, token, "127.0.0.1", 4000);
+    const n = Math.max(1, Math.min(100, Math.floor(Number(limit) || 30)));
+    const r = await api.call("agent.action", { action: "conversations.list", limit: n }, { timeout: 10_000 });
+    if (r?.timeout) return { ok: false, error: "要会话列表超时了" };
+    const d = r?.data?.data ?? r?.data ?? {};
+    const items = Array.isArray(d.conversations)
+      ? d.conversations
+          .map((c: any) => ({
+            conversation_id: String(c?.conversation_id ?? c?.id ?? ""),
+            title: typeof c?.title === "string" ? c.title : "",
+            updated_at: c?.updated_at ?? "",
+            created_at: c?.created_at ?? "",
+            status: c?.status ?? "",
+            unread_count: Number(c?.unread_count ?? 0),
+          }))
+          .filter((c: any) => c.conversation_id)
+      : [];
+    return { ok: true, items, total: Number(d.total ?? items.length), has_more: !!d.has_more };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message ?? e) };
+  } finally {
+    api?.close();
+  }
+}

@@ -6,7 +6,7 @@ import type { Context } from "whalelife";
 import { mkdir, readFile, readdir, writeFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { marvisAsk, marvisStatus, normalizeMarvis as normalize } from "./marvis.ts";
+import { marvisAsk, marvisStatus, listConversations, normalizeMarvis as normalize } from "./marvis.ts";
 import type { MarvisConfig as Config } from "./marvis.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -195,6 +195,18 @@ export async function apply(ctx: Context) {
     res.end(JSON.stringify({ ok: true, items }));
   });
 
+  ctx.web.api("/plugins/agents/marvis/conversations", async (_req: any, res: any) => {
+    await reload();
+    let body: any;
+    try {
+      body = await listConversations(cfg, 30);
+    } catch (error: any) {
+      body = { ok: false, error: error?.message ?? String(error) };
+    }
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  });
+
   ctx.web.page(
     "/plugins/agents/marvis/",
     async (_req: any, res: any) => {
@@ -248,6 +260,11 @@ export async function apply(ctx: Context) {
     <input id="mvtoken" type="text" value="${esc(cfg.token)}" placeholder="留空自动从日志里捞，它每次启动都会换">
     <label for="mvconv">固定对话 id</label>
     <input id="mvconv" type="text" value="${esc(cfg.conversation_id)}" placeholder="留空用最近一条">
+    <div class="row">
+      <div><button id="mvconvload" type="button">列出会话</button></div>
+      <div><select id="mvconvlist"><option value="">（点左边「列出会话」加载）</option></select></div>
+    </div>
+    <p class="hint" id="mvconvinfo">选一条就把它填进上面的 id，点保存才生效；留空则每次用最近一条。</p>
     <p class="hint">上次连通的版本：${esc(cfg.version_seen || "（还没连过）")}。对不上就说明 Marvis 升级过，协议可能要重摸。</p>
   </fieldset>
   <button id="save">保存</button>
@@ -316,6 +333,22 @@ async function mvRuns(){
     box.innerHTML=j.items.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+(x.ok?"完成":"失败")+' · '+x.seconds+' 秒'+(x.conversation_id?' · 对话 '+esc(String(x.conversation_id).slice(0,8)):"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'+(x.text?'<div style="margin-top:4px">'+esc(String(x.text).slice(0,300))+'</div>':"")+(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,300))+'</div>':"")+'</div>').join("");
   }catch(e){box.textContent="读取失败："+e;}
 }
+const convSel=$("mvconvlist");
+async function mvConvs(){
+  const info=$("mvconvinfo");
+  if(!convSel) return;
+  convSel.innerHTML='<option value="">读取中…</option>';
+  try{
+    const r=await fetch("/plugins/agents/marvis/conversations",{method:"POST"});
+    const j=await r.json();
+    if(!j.ok){convSel.innerHTML='<option value="">读取失败</option>';if(info)info.textContent="读不到会话列表："+(j.error||"未知");return;}
+    if(!j.items||!j.items.length){convSel.innerHTML='<option value="">（没有会话）</option>';if(info)info.textContent="Marvis 里还没有对话。";return;}
+    convSel.innerHTML='<option value="">— 选一条填进上面的 id —</option>'+j.items.map(c=>'<option value="'+esc(c.conversation_id)+'">'+esc(String(c.title||"(无标题)").slice(0,40))+' · '+esc(String(c.updated_at||"").slice(0,16).replace("T"," "))+'</option>').join("");
+    if(info)info.textContent="共 "+j.total+" 条"+(j.has_more?"（只列了前 "+j.items.length+" 条）":"")+"，选一条会填进上面的 id。";
+  }catch(e){convSel.innerHTML='<option value="">读取失败</option>';if(info)info.textContent="读不到会话列表："+e;}
+}
+if(convSel)convSel.onchange=()=>{ if(convSel.value){ $("mvconv").value=convSel.value; msg("已填进固定对话 id，记得点保存"); } };
+if($("mvconvload"))$("mvconvload").onclick=mvConvs;
 if($("mvcheck"))$("mvcheck").onclick=mvload;
 if($("mvrun"))$("mvrun").onclick=mvrun;
 mvload();
