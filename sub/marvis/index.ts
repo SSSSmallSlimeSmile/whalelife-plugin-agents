@@ -251,13 +251,13 @@ export async function apply(ctx: Context) {
     <p class="hint">上次连通的版本：${esc(cfg.version_seen || "（还没连过）")}。对不上就说明 Marvis 升级过，协议可能要重摸。</p>
   </fieldset>
   <button id="save">保存</button>
+</section>
 <section class="pg" id="pg-doc" hidden>
   <fieldset><legend>接入说明（喂给 Marvis 用）</legend>
     <p class="hint">这一段是给 Marvis 自己看的对齐说明：这边怎么调它、实测到哪些行为、想请它确认什么。复制下面整段，贴到 Marvis 的对话框里。</p>
     <div class="row"><div><button id="docCopy" type="button">复制全文</button></div><span id="docMsg" class="hint"></span></div>
     <pre id="readmetext" style="white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;max-height:520px;overflow:auto;border:1px solid rgba(127,127,127,.25);border-radius:6px;padding:10px;margin-top:8px">${esc(readme)}</pre>
   </fieldset>
-</section>
 </section>
 </div>
 </div>

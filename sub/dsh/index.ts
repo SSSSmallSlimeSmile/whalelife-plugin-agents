@@ -265,13 +265,13 @@ export async function apply(ctx: Context) {
     <p class="hint">模型和思考程度都不填就不传 --patch，用 DSH profile 自己的默认（本机是 deepseek-account / deepseek-flash / low）。</p>
   </fieldset>
   <button id="save">保存</button>
+</section>
 <section class="pg" id="pg-doc" hidden>
   <fieldset><legend>接入说明（喂给 DSH 用）</legend>
     <p class="hint">这一段是给 DSH 自己看的对齐说明：这边怎么调它、实测到哪些行为、想请它确认什么。复制下面整段，贴到 DSH 的对话框里。</p>
     <div class="row"><div><button id="docCopy" type="button">复制全文</button></div><span id="docMsg" class="hint"></span></div>
     <pre id="readmetext" style="white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;max-height:520px;overflow:auto;border:1px solid rgba(127,127,127,.25);border-radius:6px;padding:10px;margin-top:8px">${esc(readme)}</pre>
   </fieldset>
-</section>
 </section>
 </div>
 </div>
