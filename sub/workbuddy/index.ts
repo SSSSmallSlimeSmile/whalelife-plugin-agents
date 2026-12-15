@@ -133,6 +133,12 @@ export async function apply(ctx: Context) {
     async (_req: any, res: any) => {
       await reload();
       const esc = (s: string) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+      let readme = "";
+      try {
+        readme = await readFile(join(HERE, "README.md"), "utf8");
+      } catch {
+        readme = "（sub/workbuddy/README.md 缺失）";
+      }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>无头 WorkBuddy</title><link rel="stylesheet" href="/ui/styles.css"></head><body>
@@ -141,6 +147,7 @@ export async function apply(ctx: Context) {
   <div class="tabs" id="tabs">
     <button class="tab active" data-pg="run">运行</button>
     <button class="tab" data-pg="setup">设置</button>
+    <button class="tab" data-pg="doc">接入说明</button>
   </div>
   <span id="msg"></span>
 </div>
@@ -154,7 +161,7 @@ export async function apply(ctx: Context) {
       <div><button id="wbstop" type="button">停掉</button></div>
       <div><button id="wbcheck" type="button">查一次</button></div>
     </div>
-    <p class="hint">「起登录页」会在本机起它自带的 <code>--serve</code>（127.0.0.1:8765），把带密码的地址抓出来给你。用浏览器打开那个地址，在里面登录一次，凭据就落到 <code>~/.codebuddy</code>，之后「试一句」就能用。</p>
+    <p class="hint">CLI 认环境变量 <code>CODEBUDDY_AUTH_TOKEN</code>（明文 Bearer）。桌面端的登录态是加密的、CLI 默认读不到，所以 token 要么在「设置」里手填，要么让 WorkBuddy 自己写进约定文件——「接入说明」页签里有整段说明，贴给 WorkBuddy 即可。</p>
     <div id="wburl" class="hint"></div>
   </fieldset>
   <fieldset><legend>试一句</legend>
@@ -180,7 +187,21 @@ export async function apply(ctx: Context) {
     </div>
     <p class="hint">上次验通的版本：${esc(cfg.version_seen || "（还没连过）")}。对不上说明它升级过。</p>
   </fieldset>
+  <fieldset><legend>Token</legend>
+    <label for="wbtoken">手填 token（可留空）</label>
+    <input id="wbtoken" type="password" value="${esc(cfg.auth_token)}" placeholder="留着空就读下面的 token 文件">
+    <label for="wbtokenfile">token 文件（WorkBuddy 插件写到这里）</label>
+    <input id="wbtokenfile" type="text" value="${esc(cfg.token_file)}" placeholder="留空用 ~/.workbuddy/whalelife-token.json">
+    <p class="hint">「接入说明」页签里有整段说明，喂给 WorkBuddy 让它自己写一个插件，把 token 写到这个文件。手填的优先级更高。</p>
+  </fieldset>
   <button id="save">保存</button>
+</section>
+<section class="pg" id="pg-doc" hidden>
+  <fieldset><legend>接入说明（喂给 WorkBuddy 用）</legend>
+    <p class="hint">WorkBuddy 桌面端的登录态是加密的，CLI 默认读不到。这段说明是让 WorkBuddy 自己写一个插件，把 token 写到约定文件里。复制下面整段，贴到你问 WorkBuddy 的对话框里。</p>
+    <div class="row"><div><button id="docCopy" type="button">复制全文</button></div><span id="docMsg" class="hint"></span></div>
+    <pre id="readmetext" style="white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;max-height:520px;overflow:auto;border:1px solid rgba(127,127,127,.25);border-radius:6px;padding:10px;margin-top:8px">${esc(readme)}</pre>
+  </fieldset>
 </section>
 </div>
 </div>
@@ -193,7 +214,7 @@ document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
   document.querySelectorAll(".pg").forEach(s=>s.hidden=(s.id!=="pg-"+b.dataset.pg));
 });
 $("save").onclick=async()=>{
-  const body={home:$("wbhome").value,node_exe:$("wbnode").value,cli_js:$("wbcli").value,port:Number($("wbport").value)};
+  const body={home:$("wbhome").value,node_exe:$("wbnode").value,cli_js:$("wbcli").value,port:Number($("wbport").value),auth_token:$("wbtoken").value,token_file:$("wbtokenfile").value};
   $("save").disabled=true;
   try{
     const r=await fetch("/plugins/agents/workbuddy/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -209,7 +230,8 @@ async function wbload(){
   try{
     const j=await wbpost({action:"status"});
     if(!j.ok||!j.found){el.textContent="读不到："+(j.error||"没找到");return;}
-    el.textContent="CLI "+(j.cli_version||j.version||"?")+" · 登录状态还没验，点「试一句」看看"
+    el.textContent="CLI "+(j.cli_version||j.version||"?")
+      +(j.token&&j.token.found?(" · token 有了（"+(j.token.source==="config"?"手填":"文件")+"）"):" · 还没拿到 token")
       +(j.version_changed?" · 它从 "+j.version_changed.from+" 变成了 "+j.version_changed.to:"");
   }catch(e){el.textContent="读不到："+e;}
 }
@@ -248,6 +270,12 @@ async function wbRuns(){
     box.innerHTML=j.items.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+(x.ok?"完成":"失败")+' · '+x.seconds+' 秒<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'+(x.text?'<div style="margin-top:4px">'+esc(String(x.text).slice(0,300))+'</div>':"")+(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,300))+'</div>':"")+'</div>').join("");
   }catch(e){box.textContent="读取失败："+e;}
 }
+$("docCopy").onclick=async()=>{
+  const t=$("readmetext").textContent;
+  try{ await navigator.clipboard.writeText(t); $("docMsg").textContent="已复制，贴给 WorkBuddy 吧"; }
+  catch(e){ const r=document.createRange(); r.selectNodeContents($("readmetext")); const sl=getSelection(); sl.removeAllRanges(); sl.addRange(r); $("docMsg").textContent="已选中，按 Ctrl+C"; }
+  setTimeout(()=>{$("docMsg").textContent="";},2500);
+};
 wbload();
 wbRuns();
 </script></body></html>`);

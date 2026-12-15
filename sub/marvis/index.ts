@@ -200,6 +200,12 @@ export async function apply(ctx: Context) {
     async (_req: any, res: any) => {
       await reload();
       const esc = (s: string) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+      let readme = "";
+      try {
+        readme = await readFile(join(HERE, "README.md"), "utf8");
+      } catch {
+        readme = "（sub/marvis/README.md 缺失）";
+      }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>无头 Marvis</title><link rel="stylesheet" href="/ui/styles.css"></head><body>
@@ -208,6 +214,7 @@ export async function apply(ctx: Context) {
   <div class="tabs" id="tabs">
     <button class="tab active" data-pg="run">运行</button>
     <button class="tab" data-pg="setup">设置</button>
+    <button class="tab" data-pg="doc">接入说明</button>
   </div>
   <span id="msg"></span>
 </div>
@@ -244,6 +251,13 @@ export async function apply(ctx: Context) {
     <p class="hint">上次连通的版本：${esc(cfg.version_seen || "（还没连过）")}。对不上就说明 Marvis 升级过，协议可能要重摸。</p>
   </fieldset>
   <button id="save">保存</button>
+<section class="pg" id="pg-doc" hidden>
+  <fieldset><legend>接入说明（喂给 Marvis 用）</legend>
+    <p class="hint">这一段是给 Marvis 自己看的对齐说明：这边怎么调它、实测到哪些行为、想请它确认什么。复制下面整段，贴到 Marvis 的对话框里。</p>
+    <div class="row"><div><button id="docCopy" type="button">复制全文</button></div><span id="docMsg" class="hint"></span></div>
+    <pre id="readmetext" style="white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;max-height:520px;overflow:auto;border:1px solid rgba(127,127,127,.25);border-radius:6px;padding:10px;margin-top:8px">${esc(readme)}</pre>
+  </fieldset>
+</section>
 </section>
 </div>
 </div>
@@ -306,6 +320,12 @@ if($("mvcheck"))$("mvcheck").onclick=mvload;
 if($("mvrun"))$("mvrun").onclick=mvrun;
 mvload();
 mvRuns();
+$("docCopy").onclick=async()=>{
+  const t=$("readmetext").textContent;
+  try{ await navigator.clipboard.writeText(t); $("docMsg").textContent="已复制，贴给 Marvis 吧"; }
+  catch(e){ const r=document.createRange(); r.selectNodeContents($("readmetext")); const sl=getSelection(); sl.removeAllRanges(); sl.addRange(r); $("docMsg").textContent="已选中，按 Ctrl+C"; }
+  setTimeout(()=>{$("docMsg").textContent="";},2500);
+};
 </script></body></html>`);
     },
     { title: "无头 Marvis", settings: true },

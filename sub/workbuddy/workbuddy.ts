@@ -14,7 +14,7 @@
  */
 import { spawn } from "node:child_process";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
@@ -29,6 +29,10 @@ export type WorkBuddyConfig = {
   port: number;
   /** 上次验通的版本号，用来发现它升级了。 */
   version_seen: string;
+  /** 手填的 WorkBuddy token（明文，可带 Bearer 前缀）。留空就读 token_file。 */
+  auth_token: string;
+  /** WorkBuddy 那边写的 token 文件。留空用 ~/.workbuddy/whalelife-token.json。 */
+  token_file: string;
 };
 
 export const WORKBUDDY_DEFAULTS: WorkBuddyConfig = {
@@ -37,6 +41,8 @@ export const WORKBUDDY_DEFAULTS: WorkBuddyConfig = {
   cli_js: "",
   port: 8765,
   version_seen: "",
+  auth_token: "",
+  token_file: "",
 };
 
 export function normalizeWorkBuddy(raw: any): WorkBuddyConfig {
@@ -46,7 +52,54 @@ export function normalizeWorkBuddy(raw: any): WorkBuddyConfig {
     cli_js: typeof raw?.cli_js === "string" ? raw.cli_js.trim() : "",
     port: Number(raw?.port) >= 1024 && Number(raw?.port) <= 65535 ? Math.floor(Number(raw.port)) : WORKBUDDY_DEFAULTS.port,
     version_seen: typeof raw?.version_seen === "string" ? raw.version_seen.trim() : "",
+    auth_token: typeof raw?.auth_token === "string" ? raw.auth_token.trim() : "",
+    token_file: typeof raw?.token_file === "string" ? raw.token_file.trim() : "",
   };
+}
+
+const stripBearer = (s: string) => s.replace(/^\s*Bearer\s+/i, "").trim();
+
+/** 约定给 WorkBuddy 写 token 的位置。设置里可改。 */
+export function workbuddyTokenPath(cfg: WorkBuddyConfig): string {
+  if (cfg.token_file) return cfg.token_file;
+  return join(homedir(), ".workbuddy", "whalelife-token.json");
+}
+
+/** 读 token：设置里手填的优先，其次读约定文件。只读，不发请求。 */
+export function readWorkBuddyToken(cfg: WorkBuddyConfig): {
+  token: string;
+  source: "" | "config" | "file";
+  updated_at?: string;
+  error?: string;
+} {
+  if (cfg.auth_token) return { token: stripBearer(cfg.auth_token), source: "config" };
+  const p = workbuddyTokenPath(cfg);
+  let raw = "";
+  try {
+    raw = readFileSync(p, "utf8");
+  } catch {
+    return { token: "", source: "", error: `没有找到 token 文件：${p}` };
+  }
+  let text = raw.trim();
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1).trim();
+  if (!text) return { token: "", source: "", error: "token 文件是空的" };
+  try {
+    const j = JSON.parse(text);
+    const t = stripBearer(String(j?.authToken ?? j?.accessToken ?? j?.access_token ?? j?.token ?? ""));
+    if (!t) return { token: "", source: "", error: "token 文件里没有 authToken 字段" };
+    return { token: t, source: "file", updated_at: typeof j?.updatedAt === "string" ? j.updatedAt : undefined };
+  } catch {
+    // 不是 JSON 就当纯文本 token
+    const t = stripBearer(text.split(/\r?\n/)[0] ?? "");
+    if (!t) return { token: "", source: "", error: "token 文件里读不到东西" };
+    let updatedAt: string | undefined;
+    try {
+      updatedAt = new Date(statSync(p).mtimeMs).toISOString();
+    } catch {
+      /* 拿不到时间不要紧 */
+    }
+    return { token: t, source: "file", updated_at: updatedAt };
+  }
 }
 
 const cmpVer = (a: string, b: string) => {
@@ -114,13 +167,22 @@ export function findToolchain(cfg: WorkBuddyConfig): {
   return { node, cli, version, node_from, cli_from };
 }
 
-function cliEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, CODEBUDDY_FORCE_LITE_WB_BUNDLE: "1", NO_COLOR: "1" };
+function cliEnv(token?: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, CODEBUDDY_FORCE_LITE_WB_BUNDLE: "1", NO_COLOR: "1" };
+  // 中国版端点；外面没设过才补，用户自己设了别的以他那份为准
+  if (!env.CODEBUDDY_INTERNET_ENVIRONMENT) env.CODEBUDDY_INTERNET_ENVIRONMENT = "internal";
+  if (token) env.CODEBUDDY_AUTH_TOKEN = token;
+  return env;
 }
 
 /** 现状：路径找没找到、版本多少、登录态通不通。只读，不起会话。 */
 export async function workbuddyStatus(cfg: WorkBuddyConfig) {
   const t = findToolchain(cfg);
+  const tk = readWorkBuddyToken(cfg);
+  const tokenInfo = tk.token
+    ? { found: true, source: tk.source, updated_at: tk.updated_at ?? null }
+    : { found: false, source: "", error: tk.error ?? "" };
+  const tokenFile = workbuddyTokenPath(cfg);
   if (!t.node || !t.cli) {
     return {
       ok: true,
@@ -129,6 +191,8 @@ export async function workbuddyStatus(cfg: WorkBuddyConfig) {
       cli: t.cli,
       version: t.version,
       error: !t.node ? "没找到 node.exe" : "没找到 CLI 入口 codebuddy",
+      token: tokenInfo,
+      token_file: tokenFile,
     };
   }
   const r = spawnSync(t.node, [t.cli, "--version"], {
@@ -150,7 +214,9 @@ export async function workbuddyStatus(cfg: WorkBuddyConfig) {
     cli_version: ver,
     version_changed:
       cfg.version_seen && ver && cfg.version_seen !== ver ? { from: cfg.version_seen, to: ver } : null,
-    login_hint: "登录状态要跑一次 probe 才知道",
+    login_hint: tk.token ? "token 有了，跑一次 probe 看它认不认" : "还没有 token：把「接入说明」喂给 WorkBuddy，或在设置里手填",
+    token: tokenInfo,
+    token_file: tokenFile,
   };
 }
 
@@ -159,17 +225,27 @@ export async function workbuddyProbe(cfg: WorkBuddyConfig, prompt: string) {
   const t = findToolchain(cfg);
   if (!t.node || !t.cli) return { ok: false, error: "没找到 node.exe 或 CLI 入口，去设置里填" };
   const started = Date.now();
+  const tk = readWorkBuddyToken(cfg);
   const r = spawnSync(t.node, [t.cli, "-p", prompt, "--output-format", "text"], {
     encoding: "utf8",
     timeout: 120000,
     windowsHide: true,
-    env: cliEnv(),
+    env: cliEnv(tk.token || undefined),
   });
   const out = String(r.stdout ?? "").trim();
   const err = String(r.stderr ?? "").trim();
   const seconds = Math.round((Date.now() - started) / 100) / 10;
   const authFail = /Authentication required|\/login/i.test(out + " " + err);
-  if (authFail) return { ok: false, need_login: true, error: "还没登录，先在终端里 /login 一次", seconds };
+  if (authFail)
+    return {
+      ok: false,
+      need_login: true,
+      error: tk.token
+        ? "token 没被认（可能过期了）：让 WorkBuddy 重写一遍 token 文件，或重新手填"
+        : "还没有 token：把「接入说明」喂给 WorkBuddy，或在设置里手填",
+      seconds,
+      token_source: tk.source || "",
+    };
   if (r.status !== 0 && !out) return { ok: false, error: (err || out || `退出码 ${r.status}`).slice(0, 400), seconds };
   return {
     ok: true,

@@ -750,6 +750,12 @@ export async function apply(ctx: Context) {
       await reload();
       const found = findExe(cfg);
       const esc = (s: string) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+      let readme = "";
+      try {
+        readme = await readFile(join(HERE, "README.md"), "utf8");
+      } catch {
+        readme = "（sub/codex/README.md 缺失）";
+      }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>无头 Codex</title><link rel="stylesheet" href="/ui/styles.css"></head><body>
@@ -758,6 +764,7 @@ export async function apply(ctx: Context) {
   <div class="tabs" id="tabs">
     <button class="tab active" data-pg="run">运行</button>
     <button class="tab" data-pg="setup">设置</button>
+    <button class="tab" data-pg="doc">接入说明</button>
   </div>
   <span id="msg"></span>
 </div>
@@ -824,6 +831,13 @@ export async function apply(ctx: Context) {
     <label for="keep">保留最近几次</label><input id="keep" type="number" min="1" max="500" value="${cfg.keep_runs}">
   </fieldset>
   <button id="save">保存</button>
+<section class="pg" id="pg-doc" hidden>
+  <fieldset><legend>接入说明（喂给 Codex 用）</legend>
+    <p class="hint">这一段是给 Codex 自己看的对齐说明：这边怎么调它、实测到哪些行为、想请它确认什么。复制下面整段，贴到 Codex 的对话框里。</p>
+    <div class="row"><div><button id="docCopy" type="button">复制全文</button></div><span id="docMsg" class="hint"></span></div>
+    <pre id="readmetext" style="white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;max-height:520px;overflow:auto;border:1px solid rgba(127,127,127,.25);border-radius:6px;padding:10px;margin-top:8px">${esc(readme)}</pre>
+  </fieldset>
+</section>
 </section>
 </div>
 </div>
@@ -873,6 +887,12 @@ fetch("/plugins/agents/codex/gateway",{method:"POST",headers:{"Content-Type":"ap
       "</div>").join("");
   }catch(e){$("runs").textContent="读取失败："+e;}
 })();
+$("docCopy").onclick=async()=>{
+  const t=$("readmetext").textContent;
+  try{ await navigator.clipboard.writeText(t); $("docMsg").textContent="已复制，贴给 Codex 吧"; }
+  catch(e){ const r=document.createRange(); r.selectNodeContents($("readmetext")); const sl=getSelection(); sl.removeAllRanges(); sl.addRange(r); $("docMsg").textContent="已选中，按 Ctrl+C"; }
+  setTimeout(()=>{$("docMsg").textContent="";},2500);
+};
 </script></body></html>`);
     },
     { title: "无头 Codex", settings: true, navigation: true },
