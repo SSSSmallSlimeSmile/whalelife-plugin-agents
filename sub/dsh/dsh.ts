@@ -35,7 +35,7 @@ export type DshConfig = {
   timeout_seconds: number;
   /** 模型（deepseek-flash 等）。留空=用 profile 里那份。 */
   model: string;
-  /** 思考程度（low / medium / high …）。留空=同上。 */
+  /** 思考程度。DeepSeek 两条路由只认 off / low / high / max（medium 会报 UNSUPPORTED_REASONING_EFFORT）。留空=同上。 */
   reasoning: string;
   /** 配合 model/reasoning 生成 --patch 用的 provider 路由。 */
   provider: string;

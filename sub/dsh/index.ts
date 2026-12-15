@@ -230,6 +230,8 @@ export async function apply(ctx: Context) {
   </fieldset>
   <fieldset><legend>试一句</legend>
     <input id="dsprompt" type="text" placeholder="比如：只回两个字：收到">
+    <label for="dssess">续聊会话 id（留空新开）</label>
+    <input id="dssess" type="text" placeholder="留空新开；填上次的会话 id 就接着聊">
     <button id="dsrun" type="button">发</button>
     <div id="dsout" class="hint" style="white-space:pre-wrap"></div>
   </fieldset>
@@ -259,10 +261,17 @@ export async function apply(ctx: Context) {
     <label for="dsmodel">模型（留空用 profile 里的）</label>
     <input id="dsmodel" type="text" value="${esc(cfg.model)}" placeholder="deepseek-flash">
     <label for="dsreason">思考程度（留空同上）</label>
-    <input id="dsreason" type="text" value="${esc(cfg.reasoning)}" placeholder="low / medium / high">
+    <select id="dsreason">
+      <option value="" ${cfg.reasoning === "" ? "selected" : ""}>（不覆盖，用 profile 默认）</option>
+      <option value="off" ${cfg.reasoning === "off" ? "selected" : ""}>off</option>
+      <option value="low" ${cfg.reasoning === "low" ? "selected" : ""}>low</option>
+      <option value="high" ${cfg.reasoning === "high" ? "selected" : ""}>high</option>
+      <option value="max" ${cfg.reasoning === "max" ? "selected" : ""}>max</option>
+    </select>
+    <p class="hint">DeepSeek 两条路由只认 off / low / high / max；填 medium 会报 UNSUPPORTED_REASONING_EFFORT。自定义 provider 的档位以那边为准。</p>
     <label for="dsprovider">模型路由 provider（配合上面两项生成 --patch）</label>
     <input id="dsprovider" type="text" value="${esc(cfg.provider)}" placeholder="deepseek-account">
-    <p class="hint">模型和思考程度都不填就不传 --patch，用 DSH profile 自己的默认（本机是 deepseek-account / deepseek-flash / low）。</p>
+    <p class="hint">模型和思考程度都不填就不传 --patch，用 DSH profile 自己的默认（本机是 deepseek-account / deepseek-flash / low）。provider 两条：deepseek-account（账号）/ deepseek-official（API key）；模型：deepseek-flash / deepseek-v4-pro。headless 没有列模型/列会话的命令，所以这里是手填。</p>
   </fieldset>
   <button id="save">保存</button>
 </section>
@@ -313,9 +322,10 @@ async function dsrun(){
   if(!p){dsshow("先写一句");return;}
   const b=$("dsrun");b.disabled=true;dsshow("等它说…（DSH 可能要几十秒）");
   try{
-    const r=await fetch("/plugins/agents/dsh/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt:p})});
+    const r=await fetch("/plugins/agents/dsh/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt:p,session_id:($("dssess").value||"").trim()||undefined})});
     const j=await r.json();
     dsshow(j.ok?((j.seconds?"("+j.seconds+"s) ":"")+(j.text||"")+(j.sessionId?"\\n会话 "+j.sessionId:"")):("失败："+(j.error||"未知")));
+    if(j.sessionId)$("dssess").value=j.sessionId;
   }catch(e){dsshow("失败："+e);}
   finally{b.disabled=false;}
   dsload(); dsRuns();
@@ -327,9 +337,10 @@ async function dsRuns(){
     const j=await r.json();
     if(!j.ok){box.textContent="读取失败";return;}
     if(!j.items.length){box.textContent="还没有跑过。";return;}
-    box.innerHTML=j.items.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+(x.ok?"完成":"失败")+' · '+x.seconds+' 秒'+(x.session_id?' · 会话 '+esc(String(x.session_id).slice(0,18)):"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'+(x.text?'<div style="margin-top:4px">'+esc(String(x.text).slice(0,300))+'</div>':"")+(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,300))+'</div>':"")+'</div>').join("");
+    box.innerHTML=j.items.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+(x.ok?"完成":"失败")+' · '+x.seconds+' 秒'+(x.session_id?' · 会话 '+esc(String(x.session_id).slice(0,18))+' <button type="button" class="dssesspick" data-sid="'+esc(String(x.session_id))+'">用这条续聊</button>':"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'+(x.text?'<div style="margin-top:4px">'+esc(String(x.text).slice(0,300))+'</div>':"")+(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,300))+'</div>':"")+'</div>').join("");
   }catch(e){box.textContent="读取失败："+e;}
 }
+document.querySelectorAll(".dssesspick").forEach(b=>b.onclick=()=>{$("dssess").value=b.dataset.sid;dsshow("已填会话 id，直接点「发」就接着聊");});
 $("dscheck").onclick=dsload;
 $("dsrun").onclick=dsrun;
 dsload();
