@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { workbuddyStatus, workbuddyProbe, normalizeWorkBuddy as normalize } from "./workbuddy.ts";
 import type { WorkBuddyConfig as Config } from "./workbuddy.ts";
 import { workbuddyServeStart, workbuddyServeStatus, workbuddyServeStop } from "./workbuddy-serve.ts";
+import { workbuddyAcpRun, workbuddyAcpSessions, workbuddyAcpReady } from "./workbuddy-acp.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
@@ -48,6 +49,7 @@ async function recordRun(prompt: string, r: any, started: number) {
     text: String(r?.text ?? r?.answer ?? "").slice(0, 2000),
     error: r?.ok ? undefined : String(r?.error ?? "").slice(0, 500),
     conversation_id: r?.conversation_id ?? undefined,
+    session_id: r?.session_id ?? undefined,
   };
   try {
     await mkdir(RUNS, { recursive: true });
@@ -65,6 +67,21 @@ async function listRuns(limit: number): Promise<any[]> {
     }
   } catch { /* 还没跑过 */ }
   return out;
+}
+
+/** 派一句给 WorkBuddy。网关在跑时走 ACP 会话（拿得到 session_id、可续聊）；网关不在时退回 CLI -p。 */
+async function workbuddyRun(cfg: Config, prompt: string, sessionId?: string): Promise<any> {
+  const acp = await workbuddyAcpReady(cfg);
+  if (sessionId) {
+    if (!acp.ok) return { ok: false, error: "要续聊得走 ACP，但网关没起来：" + (acp.error || "") + "（在「运行」页点「起登录页」）" };
+    return await workbuddyAcpRun(cfg, prompt, { sessionId, cwd: cfg.cwd || undefined });
+  }
+  if (acp.ok) {
+    const r = await workbuddyAcpRun(cfg, prompt, { cwd: cfg.cwd || undefined });
+    if (r.ok) return r;
+    // 网关在但 ACP 半路失败：退回 -p 再试一次，省得整次派活白费
+  }
+  return await workbuddyProbe(cfg, prompt);
 }
 
 export async function apply(ctx: Context) {
@@ -86,18 +103,20 @@ export async function apply(ctx: Context) {
     danger: "safe",
     run: async () => {
       await reload();
-      return JSON.stringify(await workbuddyStatus(cfg));
+      const st: any = await workbuddyStatus(cfg);
+      return JSON.stringify({ ...st, acp: await workbuddyAcpReady(cfg) });
     },
   });
 
   ctx.tools.register({
     name: "workbuddy_run",
     description:
-      "让 WorkBuddy（腾讯 CodeBuddy CLI）干一件活，同步等它说完。走官方 CLI -p，用自己账号的额度，不占这边的上下文。",
+      "让 WorkBuddy（腾讯 CodeBuddy CLI）干一件活，同步等它说完。用自己账号的额度，不占这边的上下文。网关（--serve）在跑时走 ACP 会话，回执带 session_id；传 session_id 可以续聊，省略则新开。",
     schema: {
       type: "object",
       properties: {
         prompt: { type: "string", description: "要它做什么" },
+        session_id: { type: "string", description: "接一条已有会话（上次回执里的 session_id），省略则新开" },
       },
       required: ["prompt"],
     },
@@ -106,10 +125,11 @@ export async function apply(ctx: Context) {
       await reload();
       const prompt = String(args?.prompt ?? "").trim();
       if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
+      const sessionId = typeof args?.session_id === "string" && args.session_id.trim() ? args.session_id.trim() : "";
       const live = await liveBegin("workbuddy", prompt);
       try {
         const t0 = Date.now();
-        const r: any = await workbuddyProbe(cfg, prompt);
+        const r: any = await workbuddyRun(cfg, prompt, sessionId);
         await recordRun(prompt, r, t0);
         if (r.ok && r.version && r.version !== cfg.version_seen) {
           cfg = { ...cfg, version_seen: r.version };
@@ -151,14 +171,18 @@ export async function apply(ctx: Context) {
       const raw = Buffer.concat(chunks).toString("utf8");
       const body = raw.trim() ? JSON.parse(raw) : {};
       const action = String(body?.action ?? "status");
-      if (action === "status") return reply(200, await workbuddyStatus(cfg));
+      if (action === "status") {
+        const st: any = await workbuddyStatus(cfg);
+        return reply(200, { ...st, acp: await workbuddyAcpReady(cfg) });
+      }
       if (action === "probe") {
         const prompt = String(body?.prompt ?? "回答两个字：收到").slice(0, 2000);
+        const sid = typeof body?.session_id === "string" && body.session_id.trim() ? body.session_id.trim() : "";
         const t0 = Date.now();
         const live = await liveBegin("workbuddy", prompt);
         let r: any;
         try {
-          r = await workbuddyProbe(cfg, prompt);
+          r = await workbuddyRun(cfg, prompt, sid);
         } finally { await liveEnd(live); }
         await recordRun(prompt, r, t0);
         if (r.ok && r.version && r.version !== cfg.version_seen) {
@@ -166,6 +190,9 @@ export async function apply(ctx: Context) {
           try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响 */ }
         }
         return reply(200, r);
+      }
+      if (action === "sessions") {
+        return reply(200, await workbuddyAcpSessions(cfg, 20));
       }
       if (action === "login") {
         const info = await workbuddyServeStart(cfg, DATA, cfg.port || 8765);
@@ -230,6 +257,15 @@ export async function apply(ctx: Context) {
     <button id="wbprobe" type="button">发</button>
     <div id="wbout" class="hint"></div>
   </fieldset>
+  <fieldset><legend>会话（ACP，能续聊）</legend>
+    <label for="wbsess">续聊会话 id（留空新开）</label>
+    <input id="wbsess" type="text" placeholder="留空新开；填上次回执里的会话 id 就接着聊">
+    <div class="row">
+      <div><button id="wbsessions" type="button">列出会话</button></div>
+      <div><select id="wbsesslist"><option value="">— 先点「列出会话」 —</option></select></div>
+    </div>
+    <p class="hint">网关（--serve）在跑时才会话 id；网关没起时「发」自动退回 <code>-p</code>，那一句就没有会话 id。</p>
+  </fieldset>
   <fieldset><legend>最近几次</legend>
     <div id="runs" class="hint">读取中…</div>
   </fieldset>
@@ -243,6 +279,8 @@ export async function apply(ctx: Context) {
     <input id="wbnode" type="text" value="${esc(cfg.node_exe)}" placeholder="留空从 ~/.workbuddy/binaries/node/versions 找">
     <label for="wbcli">CLI 入口（留空自动扫）</label>
     <input id="wbcli" type="text" value="${esc(cfg.cli_js)}" placeholder="留空从 <安装根>/versions/*/resources/app.asar.unpacked/cli/bin/codebuddy 找">
+    <label for="wbcwd">工作目录（会话 cwd，留空用宿主进程当前目录）</label>
+    <input id="wbcwd" type="text" value="${esc(cfg.cwd)}" placeholder="留空 = 宿主进程的当前目录">
     <div class="row">
       <div><label for="wbport">登录页端口</label><input id="wbport" type="number" min="1024" max="65535" value="${cfg.port}"></div>
     </div>
@@ -275,7 +313,7 @@ document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
   document.querySelectorAll(".pg").forEach(s=>s.hidden=(s.id!=="pg-"+b.dataset.pg));
 });
 $("save").onclick=async()=>{
-  const body={home:$("wbhome").value,node_exe:$("wbnode").value,cli_js:$("wbcli").value,port:Number($("wbport").value),auth_token:$("wbtoken").value,token_file:$("wbtokenfile").value};
+  const body={home:$("wbhome").value,node_exe:$("wbnode").value,cli_js:$("wbcli").value,port:Number($("wbport").value),auth_token:$("wbtoken").value,token_file:$("wbtokenfile").value,cwd:$("wbcwd").value};
   $("save").disabled=true;
   try{
     const r=await fetch("/plugins/agents/workbuddy/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -317,10 +355,24 @@ if($("wbstop"))$("wbstop").onclick=async()=>{
 if($("wbprobe"))$("wbprobe").onclick=async()=>{
   const p=$("wbprompt").value.trim();if(!p){wbshow("先写一句");return;}
   $("wbprobe").disabled=true;wbshow("等它说…（最多两分钟）");
-  try{const j=await wbpost({action:"probe",prompt:p});wbshow(j.ok?((j.seconds?"("+j.seconds+"s) ":"")+j.text):("失败："+(j.error||"未知")));}
+  try{
+    const j=await wbpost({action:"probe",prompt:p,session_id:($("wbsess").value||"").trim()||undefined});
+    wbshow(j.ok?((j.seconds?"("+j.seconds+"s) ":"")+(j.text||"")+(j.session_id?"\n会话 "+j.session_id+(j.resumed?"（续聊）":""):"")):("失败："+(j.error||"未知")));
+    if(j.session_id)$("wbsess").value=j.session_id;
+  }
   catch(e){wbshow("失败："+e);}finally{$("wbprobe").disabled=false;}
   wbload(); wbRuns();
 };
+if($("wbsessions"))$("wbsessions").onclick=async()=>{
+  const sel=$("wbsesslist");sel.innerHTML="<option value=''>读取中…</option>";
+  try{
+    const j=await wbpost({action:"sessions"});
+    if(!j.ok){sel.innerHTML="<option value=''>读不到："+esc(j.error||"未知")+"</option>";return;}
+    if(!j.items.length){sel.innerHTML="<option value=''>还没有会话</option>";return;}
+    sel.innerHTML="<option value=''>— 选一个会话填进去 —</option>"+j.items.map(s=>"<option value='"+esc(s.id)+"'>"+esc(s.name||"(无名)")+" · "+s.messageCount+" 条 · "+esc(s.when||"")+"</option>").join("");
+  }catch(e){sel.innerHTML="<option value=''>读不到："+e+"</option>";}
+};
+if($("wbsesslist"))$("wbsesslist").onchange=()=>{const v=$("wbsesslist").value;if(v){$("wbsess").value=v;wbshow("已填会话 id，直接点「发」就接着聊");}};
 async function wbRuns(){
   const box=$("runs");
   try{
@@ -328,7 +380,8 @@ async function wbRuns(){
     const j=await r.json();
     if(!j.ok){box.textContent="读取失败";return;}
     if(!j.items.length){box.textContent="还没有跑过。";return;}
-    box.innerHTML=j.items.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+(x.ok?"完成":"失败")+' · '+x.seconds+' 秒<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'+(x.text?'<div style="margin-top:4px">'+esc(String(x.text).slice(0,300))+'</div>':"")+(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,300))+'</div>':"")+'</div>').join("");
+    box.innerHTML=j.items.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+(x.ok?"完成":"失败")+' · '+x.seconds+' 秒'+(x.session_id?' · 会话 '+esc(String(x.session_id).slice(0,18))+' <button class="wbsesspick" data-sid="'+esc(x.session_id)+'" type="button">用这条续聊</button>':"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'+(x.text?'<div style="margin-top:4px">'+esc(String(x.text).slice(0,300))+'</div>':"")+(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,300))+'</div>':"")+'</div>').join("");
+    box.querySelectorAll(".wbsesspick").forEach(b=>b.onclick=()=>{$("wbsess").value=b.dataset.sid;wbshow("已填会话 id，直接点「发」就接着聊");});
   }catch(e){box.textContent="读取失败："+e;}
 }
 $("docCopy").onclick=async()=>{

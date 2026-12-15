@@ -33,6 +33,8 @@ export type WorkBuddyConfig = {
   auth_token: string;
   /** WorkBuddy 那边写的 token 文件。留空用 ~/.workbuddy/whalelife-token.json。 */
   token_file: string;
+  /** 会话的 cwd（ACP session/new 用）。留空用宿主进程的当前目录。 */
+  cwd: string;
 };
 
 export const WORKBUDDY_DEFAULTS: WorkBuddyConfig = {
@@ -43,6 +45,7 @@ export const WORKBUDDY_DEFAULTS: WorkBuddyConfig = {
   version_seen: "",
   auth_token: "",
   token_file: "",
+  cwd: "",
 };
 
 export function normalizeWorkBuddy(raw: any): WorkBuddyConfig {
@@ -54,6 +57,7 @@ export function normalizeWorkBuddy(raw: any): WorkBuddyConfig {
     version_seen: typeof raw?.version_seen === "string" ? raw.version_seen.trim() : "",
     auth_token: typeof raw?.auth_token === "string" ? raw.auth_token.trim() : "",
     token_file: typeof raw?.token_file === "string" ? raw.token_file.trim() : "",
+    cwd: typeof raw?.cwd === "string" ? raw.cwd.trim() : "",
   };
 }
 
@@ -213,7 +217,9 @@ export async function workbuddyStatus(cfg: WorkBuddyConfig) {
     version: t.version || ver,
     cli_version: ver,
     version_changed:
-      cfg.version_seen && ver && cfg.version_seen !== ver ? { from: cfg.version_seen, to: ver } : null,
+      cfg.version_seen && (t.version || ver) && cfg.version_seen !== t.version && cfg.version_seen !== ver
+        ? { from: cfg.version_seen, to: t.version || ver }
+        : null,
     login_hint: tk.token ? "token 有了，跑一次 probe 看它认不认" : "还没有 token：把「接入说明」喂给 WorkBuddy，或在设置里手填",
     token: tokenInfo,
     token_file: tokenFile,
