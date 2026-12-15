@@ -13,6 +13,21 @@ import { workbuddyServeStart, workbuddyServeStatus, workbuddyServeStop } from ".
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
 
+/** 同步等结果的派活起手写一条临时登记，结束删掉。thinking-space 的状态记录读这个目录。 */
+const LIVE = join(DATA, "live");
+let liveSeq = 0;
+async function liveBegin(kind: string, title: string): Promise<string> {
+  const id = kind + "-" + Date.now() + "-" + ++liveSeq;
+  try {
+    await mkdir(LIVE, { recursive: true });
+    await writeFile(join(LIVE, id + ".json"), JSON.stringify({ id, kind, title: String(title ?? "").slice(0, 120), started: Date.now() }), "utf8");
+  } catch { /* 登记不上不影响干活 */ }
+  return id;
+}
+async function liveEnd(id: string) {
+  try { await rm(join(LIVE, id + ".json"), { force: true }); } catch { /* 同上 */ }
+}
+
 const RUNS = join(DATA, "runs");
 const RUN_KEEP = 30;
 function runId(t: number): string {
@@ -63,6 +78,48 @@ export async function apply(ctx: Context) {
   };
   await reload();
 
+  ctx.tools.register({
+    name: "workbuddy_status",
+    description:
+      "看无头 WorkBuddy（腾讯 CodeBuddy CLI）的现状：装在哪、版本多少、token 有没有、登录态认不认。只读，不派活。",
+    schema: { type: "object", properties: {}, required: [] },
+    danger: "safe",
+    run: async () => {
+      await reload();
+      return JSON.stringify(await workbuddyStatus(cfg));
+    },
+  });
+
+  ctx.tools.register({
+    name: "workbuddy_run",
+    description:
+      "让 WorkBuddy（腾讯 CodeBuddy CLI）干一件活，同步等它说完。走官方 CLI -p，用自己账号的额度，不占这边的上下文。",
+    schema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "要它做什么" },
+      },
+      required: ["prompt"],
+    },
+    danger: "ask",
+    run: async (args: any) => {
+      await reload();
+      const prompt = String(args?.prompt ?? "").trim();
+      if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
+      const live = await liveBegin("workbuddy", prompt);
+      try {
+        const t0 = Date.now();
+        const r: any = await workbuddyProbe(cfg, prompt);
+        await recordRun(prompt, r, t0);
+        if (r.ok && r.version && r.version !== cfg.version_seen) {
+          cfg = { ...cfg, version_seen: r.version };
+          try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响 */ }
+        }
+        return JSON.stringify(r);
+      } finally { await liveEnd(live); }
+    },
+  });
+
   ctx.web.api("/plugins/agents/workbuddy/save", async (req: any, res: any) => {
     const reply = (code: number, body: any) => {
       res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -98,7 +155,11 @@ export async function apply(ctx: Context) {
       if (action === "probe") {
         const prompt = String(body?.prompt ?? "回答两个字：收到").slice(0, 2000);
         const t0 = Date.now();
-        const r: any = await workbuddyProbe(cfg, prompt);
+        const live = await liveBegin("workbuddy", prompt);
+        let r: any;
+        try {
+          r = await workbuddyProbe(cfg, prompt);
+        } finally { await liveEnd(live); }
         await recordRun(prompt, r, t0);
         if (r.ok && r.version && r.version !== cfg.version_seen) {
           cfg = { ...cfg, version_seen: r.version };
