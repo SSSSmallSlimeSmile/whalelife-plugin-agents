@@ -45,6 +45,91 @@ type Approval = "never" | "on-request" | "on-failure" | "untrusted";
 /** codex exec -c model_reasoning_effort= 的候选档位（各模型支持的是其子集，见 ~/.codex/models_cache.json）。 */
 const REASONING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
+/** Codex 的模型目录（codex debug models）。只取 visibility=list 的，缓存 5 分钟。 */
+type ModelInfo = { slug: string; display: string; defaultReasoning: string; efforts: string[] };
+let catalogCache: { at: number; exe: string; list: ModelInfo[] } | null = null;
+function readModelCatalog(exePath: string): ModelInfo[] {
+  if (catalogCache && catalogCache.exe === exePath && Date.now() - catalogCache.at < 5 * 60 * 1000) return catalogCache.list;
+  try {
+    const r = spawnSync(exePath, ["debug", "models"], { encoding: "utf8", timeout: 30000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+    if (r.status !== 0 || !r.stdout) return catalogCache?.list ?? [];
+    const j = JSON.parse(r.stdout);
+    const list: ModelInfo[] = (Array.isArray(j?.models) ? j.models : [])
+      .filter((m: any) => m && m.visibility === "list" && typeof m.slug === "string")
+      .map((m: any) => ({
+        slug: m.slug,
+        display: String(m.display_name ?? m.slug),
+        defaultReasoning: String(m.default_reasoning_level ?? ""),
+        efforts: (Array.isArray(m.supported_reasoning_levels) ? m.supported_reasoning_levels : [])
+          .map((x: any) => String(x?.effort ?? ""))
+          .filter(Boolean),
+      }));
+    catalogCache = { at: Date.now(), exe: exePath, list };
+    return list;
+  } catch {
+    return catalogCache?.list ?? [];
+  }
+}
+
+/** 通过 App Server 的 thread/list 列出无头（exec）线程。起一次进程，问完就关。 */
+function listCodexThreads(exePath: string, limit = 30): Promise<{ ok: boolean; items?: any[]; nextCursor?: string | null; error?: string }> {
+  return new Promise((done) => {
+    let finished = false;
+    let timer: any = null;
+    let proc: any;
+    const finish = (v: any) => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      try { proc?.kill(); } catch { /* 已经退了 */ }
+      done(v);
+    };
+    try {
+      proc = spawn(exePath, ["app-server", "--stdio"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    } catch (e: any) {
+      return done({ ok: false, error: String(e?.message ?? e) });
+    }
+    timer = setTimeout(() => finish({ ok: false, error: "app-server 15 秒没回" }), 15000);
+    const send = (o: any) => { try { proc.stdin.write(JSON.stringify(o) + "\n"); } catch { /* 管道关了 */ } };
+    let buf = "";
+    proc.stdout.on("data", (d: any) => {
+      buf += d.toString();
+      let i: number;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line) continue;
+        let m: any;
+        try { m = JSON.parse(line); } catch { continue; }
+        if (m.id === 1) {
+          send({ method: "initialized", params: {} });
+          send({ id: 3, method: "thread/list", params: { sourceKinds: ["exec"], sortKey: "updated_at", useStateDbOnly: true, limit } });
+        } else if (m.id === 3) {
+          if (m.error) return finish({ ok: false, error: String(m.error?.message ?? JSON.stringify(m.error)).slice(0, 300) });
+          const data = Array.isArray(m.result?.data) ? m.result.data : [];
+          finish({
+            ok: true,
+            nextCursor: m.result?.nextCursor ?? null,
+            items: data.map((x: any) => ({
+              id: String(x.id ?? ""),
+              preview: String(x.preview ?? x.name ?? "").slice(0, 160),
+              updatedAt: Number(x.updatedAt ?? 0) || null,
+              model: x.model ?? null,
+              reasoningEffort: x.reasoningEffort ?? null,
+              cwd: x.cwd ?? null,
+              status: x.status ?? null,
+            })),
+          });
+        }
+      }
+    });
+    proc.on("error", (e: any) => finish({ ok: false, error: String(e?.message ?? e) }));
+    proc.on("exit", () => { if (!finished) finish({ ok: false, error: "app-server 提前退出" }); });
+    send({ id: 1, method: "initialize", params: { clientInfo: { name: "whalelife_codex", version: "1.0.0" } } });
+  });
+}
+
+
 type Config = {
   /** codex.exe 路径。留空自动找。 */
   codex_exe: string;
@@ -744,12 +829,55 @@ export async function apply(ctx: Context) {
     res.end(JSON.stringify({ ok: true, running: alive.size, items }));
   });
 
+  ctx.web.api("/plugins/agents/codex/threads", async (_req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      await reload();
+      const found = findExe(cfg);
+      if (!found) return reply(400, { ok: false, error: "没找到 codex.exe" });
+      const r = await listCodexThreads(found.path, 30);
+      return reply(200, r);
+    } catch (error: any) {
+      return reply(500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
+  ctx.web.api("/plugins/agents/codex/run", async (req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.trim() ? JSON.parse(raw) : {};
+      const prompt = String(body?.prompt ?? "").trim();
+      if (!prompt) return reply(400, { ok: false, error: "prompt 不能为空" });
+      const r = await start({
+        prompt,
+        resume: typeof body?.resume === "string" && body.resume.trim() ? body.resume.trim() : undefined,
+        sandbox: body?.sandbox === "workspace-write" ? "workspace-write" : undefined,
+        cwd: typeof body?.cwd === "string" ? body.cwd : undefined,
+      });
+      if (!r.ok) return reply(400, { ok: false, error: r.error });
+      return reply(200, { ok: true, run_id: r.run!.id, pid: r.run!.pid });
+    } catch (error: any) {
+      return reply(500, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
   ctx.web.page(
     "/plugins/agents/codex/",
     async (_req: any, res: any) => {
       await reload();
       const found = findExe(cfg);
       const esc = (s: string) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+      const catalog = found ? readModelCatalog(found.path) : [];
+      const catJson = JSON.stringify(catalog).replace(/</g, "\\u003c");
       let readme = "";
       try {
         readme = await readFile(join(HERE, "README.md"), "utf8");
@@ -777,6 +905,19 @@ export async function apply(ctx: Context) {
   <fieldset><legend>最近几次</legend>
     <div id="runs" class="hint">读取中…</div>
   </fieldset>
+  <fieldset><legend>续聊一个已有线程</legend>
+    <label for="resumeid">线程 id（uuid）</label>
+    <input id="resumeid" type="text" placeholder="留空 = 新开一条线程">
+    <label for="resumeprompt">接着说…</label>
+    <textarea id="resumeprompt" rows="2" placeholder="要对这条线程说什么"></textarea>
+    <div class="row"><div><button id="resumego" type="button">派它续聊</button></div><span id="resumemsg" class="hint"></span></div>
+    <p class="hint">走 <code>codex exec resume &lt;id&gt;</code>，后台跑、不等它跑完；跑完在「最近几次」里看。</p>
+  </fieldset>
+  <fieldset><legend>Codex 线程（exec）</legend>
+    <div class="row"><div><button id="threload" type="button">刷新</button></div><span id="thmsg" class="hint"></span></div>
+    <div id="thlist" class="hint">读取中…</div>
+    <p class="hint">来自 App Server 的 <code>thread/list</code>（sourceKinds: exec）。点「续聊」会把线程 id 填到上面的框里。</p>
+  </fieldset>
 </section>
 <section class="pg" id="pg-setup" hidden>
   <fieldset><legend>可执行文件</legend>
@@ -796,13 +937,15 @@ export async function apply(ctx: Context) {
     <input id="cwd" type="text" value="${esc(cfg.default_cwd)}" placeholder="留空用 data/work">
     <p class="hint">别指到有 AGENTS.md 的仓库根上——Codex 会往上找到它，把整份内容当指令读进去。</p>
     <label for="model">默认模型</label>
-    <input id="model" type="text" value="${esc(cfg.model)}" placeholder="留空用 Codex 自己的配置">
+    ${catalog.length
+      ? `<select id="model"><option value="">跟随 Codex 自己的配置（config.toml）</option>${catalog.map((m) => `<option value="${esc(m.slug)}" ${cfg.model === m.slug ? "selected" : ""}>${esc(m.display)}（${esc(m.slug)}）</option>`).join("")}${cfg.model && !catalog.some((m) => m.slug === cfg.model) ? `<option value="${esc(cfg.model)}" selected>${esc(cfg.model)}（不在目录里，原样传）</option>` : ""}</select>`
+      : `<input id="model" type="text" value="${esc(cfg.model)}" placeholder="留空用 Codex 自己的配置（没拿到模型目录，手填）">`}
     <label for="reasoning">思考程度（reasoning effort）</label>
     <select id="reasoning">
       <option value="" ${cfg.reasoning_effort === "" ? "selected" : ""}>跟随 Codex 自己的配置（config.toml）</option>
       ${REASONING_LEVELS.map((l) => `<option value="${l}" ${cfg.reasoning_effort === l ? "selected" : ""}>${l}</option>`).join("")}
     </select>
-    <p class="hint">传法 <code>-c model_reasoning_effort=…</code>。各模型支持的档位不同（gpt-6.3-astra：low / medium / high / xhigh / max / ultra / persistent），不支持的值 Codex 会报错；留空则用它 config.toml 里的设置。</p>
+    <p class="hint">传法 <code>-c model_reasoning_effort=…</code>。选项按上面选的模型过滤（来自 <code>codex debug models</code>）；留空则用它 config.toml 里的设置。换模型后档位会被清空重选。</p>
     <p class="hint">Codex 的模型池和宿主不是一套：宿主模型（如 deepseek-flash）会被它拒。常用：gpt-6.3-astra（默认）、gpt-6.1-sol、gpt-6.2-astra、gpt-6-sol…</p>
     <label for="proxy">代理</label>
     <input id="proxy" type="text" value="${esc(cfg.proxy)}" placeholder="例如 http://127.0.0.1:10808，留空不注入">
@@ -843,6 +986,20 @@ export async function apply(ctx: Context) {
 </div>
 <script>
 const $=(id)=>document.getElementById(id);
+const CATALOG=${catJson};
+function fillReasoning(){
+  const sel=$("reasoning"); if(!sel) return;
+  const cur=sel.value;
+  const selM=$("model");
+  const m=(selM&&selM.tagName==="SELECT")?CATALOG.find(x=>x.slug===selM.value):null;
+  const levels=m?m.efforts:(CATALOG.length?Array.from(new Set(CATALOG.reduce((a,x)=>a.concat(x.efforts),[]))):["minimal","low","medium","high","xhigh","max","ultra","persistent"]);
+  let html='<option value="">跟随 Codex 自己的配置（config.toml）</option>';
+  html+=levels.map(l=>'<option value="'+l+'">'+l+(m&&m.defaultReasoning===l?'（模型默认）':'')+'</option>').join("");
+  if(cur&&levels.indexOf(cur)<0) html+='<option value="'+cur+'">'+cur+'（当前值，该模型可能不支持）</option>';
+  sel.innerHTML=html;
+  if(cur) sel.value=cur;
+}
+
 const msg=(t,c)=>{const el=$("msg");el.textContent=t;el.style.color=c||"#0a6";setTimeout(()=>{if(el.textContent===t)el.textContent=""},3000);};
 document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
   document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("active",x===b));
@@ -872,7 +1029,7 @@ $("gstart").onclick=()=>gw("start");
 $("gstop").onclick=()=>gw("stop");
 $("ggen").onclick=()=>{const a=new Uint8Array(32);crypto.getRandomValues(a);$("gtoken").value=Array.from(a,x=>("0"+x.toString(16)).slice(-2)).join("");};
 fetch("/plugins/agents/codex/gateway",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"status"})}).then(r=>r.json()).then(j=>{const el=$("gstat");if(el)el.textContent=j.ok?("网关状态："+(j.status===200?"在听":"未通")):("网关状态：失败 · "+(j.error||"未知"));}).catch(()=>{});
-(async()=>{
+async function loadRuns(){
   try{
     const r=await fetch("/plugins/agents/codex/runs",{method:"POST"});
     const j=await r.json();
@@ -886,7 +1043,42 @@ fetch("/plugins/agents/codex/gateway",{method:"POST",headers:{"Content-Type":"ap
       (x.answer?"<div style=\\"margin-top:4px\\">"+x.answer.replace(/</g,"&lt;").slice(0,300)+"</div>":"")+
       "</div>").join("");
   }catch(e){$("runs").textContent="读取失败："+e;}
-})();
+}
+loadRuns();
+fillReasoning();
+if($("model")&&$("model").tagName==="SELECT"){$("model").onchange=()=>{$("reasoning").value="";fillReasoning();};}
+async function loadThreads(){
+  const box=$("thlist");box.textContent="读取中…";
+  try{
+    const r=await fetch("/plugins/agents/codex/threads",{method:"POST"});
+    const j=await r.json();
+    if(!j.ok){box.textContent="读取失败："+(j.error||"未知");return;}
+    if(!j.items||!j.items.length){box.textContent="还没有 exec 线程。";return;}
+    box.innerHTML=j.items.map(x=>{
+      const t=x.updatedAt?new Date(x.updatedAt*1000).toLocaleString():"";
+      return '<div style="border-bottom:1px solid #eee;padding:6px 0">'+
+        '<div>'+String(x.preview||"(无预览)").replace(/</g,"&lt;").slice(0,130)+'</div>'+
+        '<div style="color:#666;font-size:12px">'+t+(x.model?' · '+x.model:'')+(x.reasoningEffort?' · '+x.reasoningEffort:'')+' · '+String(x.id).slice(0,8)+
+        ' <button type="button" data-tid="'+x.id+'" onclick="useThread(this.dataset.tid)">续聊</button></div></div>';
+    }).join("");
+  }catch(e){box.textContent="读取失败："+e;}
+}
+function useThread(id){$("resumeid").value=id;$("resumeprompt").focus();$("resumemsg").textContent="已填线程 "+String(id).slice(0,8);}
+$("threload").onclick=loadThreads;
+$("resumego").onclick=async()=>{
+  const p=$("resumeprompt").value.trim();
+  if(!p){$("resumemsg").textContent="先写点要说的";return;}
+  $("resumego").disabled=true;
+  try{
+    const body={prompt:p}; const rid=$("resumeid").value.trim(); if(rid) body.resume=rid;
+    const r=await fetch("/plugins/agents/codex/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const j=await r.json();
+    $("resumemsg").textContent=j.ok?("已派 "+j.run_id+"，后台跑"):("失败："+(j.error||"未知"));
+    if(j.ok){$("resumeprompt").value="";setTimeout(()=>{if(typeof loadRuns==="function")loadRuns();},1500);}
+  }catch(e){$("resumemsg").textContent="失败："+e;}
+  finally{$("resumego").disabled=false;}
+};
+loadThreads();
 $("docCopy").onclick=async()=>{
   const t=$("readmetext").textContent;
   try{ await navigator.clipboard.writeText(t); $("docMsg").textContent="已复制，贴给 Codex 吧"; }
