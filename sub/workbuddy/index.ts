@@ -222,7 +222,7 @@ export async function apply(ctx: Context) {
       <div><button id="wbstop" type="button">停掉</button></div>
       <div><button id="wbcheck" type="button">查一次</button></div>
     </div>
-    <p class="hint">CLI 认环境变量 <code>CODEBUDDY_AUTH_TOKEN</code>（明文 Bearer）。桌面端的登录态是加密的、CLI 默认读不到，所以 token 要么在「设置」里手填，要么让 WorkBuddy 自己写进约定文件——「接入说明」页签里有整段说明，贴给 WorkBuddy 即可。</p>
+    <p class="hint">登录态由 CLI 自己存（走过一次 ACP authenticate 后 <code>-p</code> 就能用）。失效时可在「设置」手填 token，或重走一次 ACP 登录。</p>
     <div id="wburl" class="hint"></div>
   </fieldset>
   <fieldset><legend>试一句</legend>
@@ -259,7 +259,7 @@ export async function apply(ctx: Context) {
 </section>
 <section class="pg" id="pg-doc" hidden>
   <fieldset><legend>接入说明（喂给 WorkBuddy 用）</legend>
-    <p class="hint">WorkBuddy 桌面端的登录态是加密的，CLI 默认读不到。这段说明是让 WorkBuddy 自己写一个插件，把 token 写到约定文件里。复制下面整段，贴到你问 WorkBuddy 的对话框里。</p>
+    <p class="hint">这是给 WorkBuddy 对齐用的接入说明：我们怎么调它、实测到什么、请它确认什么。复制下面整段，贴到你问 WorkBuddy 的对话框里。</p>
     <div class="row"><div><button id="docCopy" type="button">复制全文</button></div><span id="docMsg" class="hint"></span></div>
     <pre id="readmetext" style="white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;max-height:520px;overflow:auto;border:1px solid rgba(127,127,127,.25);border-radius:6px;padding:10px;margin-top:8px">${esc(readme)}</pre>
   </fieldset>
