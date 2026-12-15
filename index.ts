@@ -60,6 +60,9 @@ type Sandbox = "read-only" | "workspace-write";
 /** 审批策略。非交互执行没人能点批准，默认给 never，否则一律卡死。 */
 type Approval = "never" | "on-request" | "on-failure" | "untrusted";
 
+/** codex exec -c model_reasoning_effort= 的候选档位（各模型支持的是其子集，见 ~/.codex/models_cache.json）。 */
+const REASONING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+
 type Config = {
   /** codex.exe 路径。留空自动找。 */
   codex_exe: string;
@@ -75,6 +78,8 @@ type Config = {
   keep_runs: number;
   /** 默认模型，留空用 Codex 自己的配置。 */
   model: string;
+  /** 默认思考程度（model_reasoning_effort）。留空用 Codex 自己的配置。 */
+  reasoning_effort: string;
   /** 只读网关通行令牌（两边填同一个）。保存时写到 skill 目录的 token.txt。 */
   gateway_token: string;
   /** skill 目录（whalelife-readonly），令牌和 ctl.mjs 都在它下面。 */
@@ -98,6 +103,7 @@ const DEFAULTS: Config = {
   max_minutes: 20,
   keep_runs: 24,
   model: "",
+  reasoning_effort: "",
   gateway_token: "",
   gateway_skill_dir: "C:\\Users\\SmallSlimeSmile\\.agents\\skills\\whalelife-readonly",
   gateway_upstream_port: 9270,
@@ -129,6 +135,7 @@ function normalize(raw: any): Config {
     max_minutes: Number(raw?.max_minutes) > 0 ? Math.min(600, Math.floor(Number(raw.max_minutes))) : DEFAULTS.max_minutes,
     keep_runs: Number(raw?.keep_runs) > 0 ? Math.min(500, Math.floor(Number(raw.keep_runs))) : DEFAULTS.keep_runs,
     model: typeof raw?.model === "string" ? raw.model.trim() : "",
+    reasoning_effort: REASONING_LEVELS.includes(String(raw?.reasoning_effort ?? "").trim()) ? String(raw.reasoning_effort).trim() : "",
     gateway_token: typeof raw?.gateway_token === "string" && /^[A-Za-z0-9_-]{32,}$/.test(raw.gateway_token.trim()) ? raw.gateway_token.trim() : "",
     gateway_skill_dir: typeof raw?.gateway_skill_dir === "string" && raw.gateway_skill_dir.trim() ? raw.gateway_skill_dir.trim() : DEFAULTS.gateway_skill_dir,
     gateway_upstream_port: Number(raw?.gateway_upstream_port) >= 1 && Number(raw?.gateway_upstream_port) <= 65535 ? Math.floor(Number(raw.gateway_upstream_port)) : DEFAULTS.gateway_upstream_port,
@@ -298,6 +305,7 @@ export async function apply(ctx: Context) {
     cwd?: string;
     resume?: string;
     model?: string;
+    reasoning?: string;
     origin?: string;
   }): Promise<{ ok: boolean; error?: string; run?: Run }> => {
     await reload();
@@ -320,6 +328,8 @@ export async function apply(ctx: Context) {
     if (cfg.server_url) args.push("--remote", cfg.server_url);
     const model = opts.model?.trim() || cfg.model;
     if (model) args.push("-m", model);
+    const reasoning = opts.reasoning?.trim() || cfg.reasoning_effort;
+    if (reasoning) args.push("-c", `model_reasoning_effort="${reasoning}"`);
     if (opts.resume) args.push("resume", opts.resume);
     args.push(opts.prompt);
 
@@ -440,6 +450,7 @@ export async function apply(ctx: Context) {
         cwd: { type: "string", description: "工作目录，省略用插件默认的 data/work" },
         resume: { type: "string", description: "接一条已有线程的 uuid" },
         model: { type: "string", description: "指定模型，省略用 Codex 自己的配置" },
+        reasoning: { type: "string", description: "思考程度：minimal / low / medium / high / xhigh / max / ultra / persistent，省略用配置或 Codex 默认" },
       },
       required: ["prompt"],
     },
@@ -458,6 +469,7 @@ export async function apply(ctx: Context) {
         cwd: typeof args?.cwd === "string" ? args.cwd : undefined,
         resume: typeof args?.resume === "string" ? args.resume.trim() : undefined,
         model: typeof args?.model === "string" ? args.model : undefined,
+        reasoning: typeof args?.reasoning === "string" ? args.reasoning : undefined,
       });
       if (!r.ok) return JSON.stringify({ ok: false, error: r.error });
       return JSON.stringify({
@@ -1016,6 +1028,13 @@ export async function apply(ctx: Context) {
     <p class="hint">别指到有 AGENTS.md 的仓库根上——Codex 会往上找到它，把整份内容当指令读进去。</p>
     <label for="model">默认模型</label>
     <input id="model" type="text" value="${esc(cfg.model)}" placeholder="留空用 Codex 自己的配置">
+    <label for="reasoning">思考程度（reasoning effort）</label>
+    <select id="reasoning">
+      <option value="" ${cfg.reasoning_effort === "" ? "selected" : ""}>跟随 Codex 自己的配置（config.toml）</option>
+      ${REASONING_LEVELS.map((l) => `<option value="${l}" ${cfg.reasoning_effort === l ? "selected" : ""}>${l}</option>`).join("")}
+    </select>
+    <p class="hint">传法 <code>-c model_reasoning_effort=…</code>。各模型支持的档位不同（gpt-6.3-astra：low / medium / high / xhigh / max / ultra / persistent），不支持的值 Codex 会报错；留空则用它 config.toml 里的设置。</p>
+    <p class="hint">Codex 的模型池和宿主不是一套：宿主模型（如 deepseek-flash）会被它拒。常用：gpt-6.3-astra（默认）、gpt-6.1-sol、gpt-6.2-astra、gpt-6-sol…</p>
     <label for="proxy">代理</label>
     <input id="proxy" type="text" value="${esc(cfg.proxy)}" placeholder="例如 http://127.0.0.1:10808，留空不注入">
     <p class="hint">只注入给 Codex 这个子进程，不动系统代理。填了会给它设 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY，本机地址走直连。</p>
@@ -1079,7 +1098,7 @@ document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
 });
 $("save").onclick=async()=>{
   const body={codex_exe:$("exe").value,default_sandbox:$("sandbox").value,default_cwd:$("cwd").value,
-    server_url:$("server").value,max_minutes:Number($("maxmin").value),keep_runs:Number($("keep").value),model:$("model").value,
+    server_url:$("server").value,max_minutes:Number($("maxmin").value),keep_runs:Number($("keep").value),model:$("model").value,reasoning_effort:$("reasoning").value,
     gateway_token:$("gtoken").value,gateway_upstream_port:Number($("gport").value),proxy:$("proxy").value,
     marvis:{install_dir:$("mvinstdir").value,port:Number($("mvport").value),timeout_seconds:Number($("mvtimeout").value),token:$("mvtoken").value,conversation_id:$("mvconv").value}};
   body.workbuddy={home:$("wbhome").value,node_exe:$("wbnode").value,cli_js:$("wbcli").value,port:Number($("wbport").value)};
