@@ -220,6 +220,26 @@ export async function apply(ctx: Context) {
 .md-view a{color:var(--accent,#6158d9)}
 details.md-raw{margin-top:10px}
 details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
+
+/* ——— 统一排版（无头代理一家子） ——— */
+.panel-body .hint{display:block}
+.panel-body fieldset{border:1px solid var(--line,#e3e6ef);border-radius:12px;padding:4px 16px 15px;margin:0 0 14px;min-inline-size:0;background:var(--surface,#fff);box-shadow:0 1px 2px rgba(16,24,40,.04)}
+.panel-body fieldset>legend{padding:0 8px;font-size:12.5px;font-weight:600;color:var(--text,#2b2f3a)}
+.panel-body fieldset>label{display:block;margin:12px 0 5px;font-size:12.5px;color:var(--muted,#6b7181)}
+.panel-body fieldset>label:first-of-type{margin-top:10px}
+.panel-body fieldset>input[type=text],.panel-body fieldset>input[type=password],.panel-body fieldset>input[type=number],.panel-body fieldset>input[type=url],.panel-body fieldset>select,.panel-body fieldset>textarea{display:block;width:100%;box-sizing:border-box}
+.panel-body fieldset>textarea{min-height:64px}
+.panel-body fieldset>p,.panel-body fieldset>.hint{display:block;margin:8px 0 0;font-size:12px;line-height:1.7;color:var(--muted,#6b7181)}
+.panel-body fieldset>.hint code,.panel-body .howto code{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;background:rgba(127,127,127,.12);padding:1px 5px;border-radius:4px}
+.panel-body fieldset>button,.panel-body fieldset>.row{margin-top:10px}
+.panel-body .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.panel-body .row>div{flex:1 1 180px;min-width:0}
+.panel-body .row label{display:block;margin:0 0 4px;font-size:12.5px;color:var(--muted,#6b7181)}
+.panel-body .row input,.panel-body .row select,.panel-body .row textarea{width:100%;box-sizing:border-box}
+.panel-body button:not(.tab):not(.btn){display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--line,#dfe2eb);background:#fff;border-radius:8px;padding:7px 13px;font-size:13px;font-weight:500;color:var(--text,#2b2f3a);white-space:nowrap;cursor:pointer;transition:background .15s}
+.panel-body button:not(.tab):not(.btn):hover{background:#f6f6fb}
+.panel-body button:not(.tab):not(.btn):disabled{opacity:.45;cursor:not-allowed}
+.howto{margin:8px 0 0;font-size:12.5px;line-height:1.8;color:var(--muted,#6b7181)}
 </style></head><body>
 <div class="panel">
 <div class="panel-header">

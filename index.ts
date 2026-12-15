@@ -162,6 +162,26 @@ export async function apply(ctx: Context) {
 .kid-desc{margin:4px 0 0;font-size:13px}
 .kid-tools{margin:4px 0 0;font-size:12px;opacity:.6;font-family:ui-monospace,Consolas,monospace}
 .kid-last{margin:4px 0 0;font-size:12px;opacity:.72}
+
+/* ——— 统一排版（无头代理一家子） ——— */
+.panel-body .hint{display:block}
+.panel-body fieldset{border:1px solid var(--line,#e3e6ef);border-radius:12px;padding:4px 16px 15px;margin:0 0 14px;min-inline-size:0;background:var(--surface,#fff);box-shadow:0 1px 2px rgba(16,24,40,.04)}
+.panel-body fieldset>legend{padding:0 8px;font-size:12.5px;font-weight:600;color:var(--text,#2b2f3a)}
+.panel-body fieldset>label{display:block;margin:12px 0 5px;font-size:12.5px;color:var(--muted,#6b7181)}
+.panel-body fieldset>label:first-of-type{margin-top:10px}
+.panel-body fieldset>input[type=text],.panel-body fieldset>input[type=password],.panel-body fieldset>input[type=number],.panel-body fieldset>input[type=url],.panel-body fieldset>select,.panel-body fieldset>textarea{display:block;width:100%;box-sizing:border-box}
+.panel-body fieldset>textarea{min-height:64px}
+.panel-body fieldset>p,.panel-body fieldset>.hint{display:block;margin:8px 0 0;font-size:12px;line-height:1.7;color:var(--muted,#6b7181)}
+.panel-body fieldset>.hint code,.panel-body .howto code{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;background:rgba(127,127,127,.12);padding:1px 5px;border-radius:4px}
+.panel-body fieldset>button,.panel-body fieldset>.row{margin-top:10px}
+.panel-body .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.panel-body .row>div{flex:1 1 180px;min-width:0}
+.panel-body .row label{display:block;margin:0 0 4px;font-size:12.5px;color:var(--muted,#6b7181)}
+.panel-body .row input,.panel-body .row select,.panel-body .row textarea{width:100%;box-sizing:border-box}
+.panel-body button:not(.tab):not(.btn){display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--line,#dfe2eb);background:#fff;border-radius:8px;padding:7px 13px;font-size:13px;font-weight:500;color:var(--text,#2b2f3a);white-space:nowrap;cursor:pointer;transition:background .15s}
+.panel-body button:not(.tab):not(.btn):hover{background:#f6f6fb}
+.panel-body button:not(.tab):not(.btn):disabled{opacity:.45;cursor:not-allowed}
+.howto{margin:8px 0 0;font-size:12.5px;line-height:1.8;color:var(--muted,#6b7181)}
 </style></head><body>
 <div class="panel">
 <div class="panel-header">
@@ -176,8 +196,8 @@ export async function apply(ctx: Context) {
   <div class="kids">${kids.length ? kids.map(card).join("") : '<p class="hint">sub/ 下没有子插件。</p>'}</div>
 </fieldset>
 <fieldset><legend>怎么用</legend>
-  <p class="hint">派活直接调工具：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code>、<code>marvis_run</code>、<code>antigravity_run</code>、<code>workbuddy_run</code>（同步等结果）。每条工具的名字和参数在各自的设置页和 README 里。</p>
-  <p class="hint">要新接一个无头：照 <code>sub/codex</code> 的形状在 <code>sub/</code> 下建一个子插件（<code>plugin.yaml</code> + <code>index.ts</code> + <code>README.md</code>），再把它加到本插件 <code>plugin.yaml</code> 的 <code>sub:</code> 列表里。总览页会自动多出它那一张卡。每个子插件的「接入说明」页签里有整段对齐说明。</p>
+  <p class="howto">派活直接调工具：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code>、<code>marvis_run</code>、<code>antigravity_run</code>、<code>workbuddy_run</code>（同步等结果）。每条工具的名字和参数在各自的设置页和 README 里。</p>
+  <p class="howto">要新接一个无头：照 <code>sub/codex</code> 的形状在 <code>sub/</code> 下建一个子插件（<code>plugin.yaml</code> + <code>index.ts</code> + <code>README.md</code>），再把它加到本插件 <code>plugin.yaml</code> 的 <code>sub:</code> 列表里。总览页会自动多出它那一张卡。每个子插件的「接入说明」页签里有整段对齐说明。</p>
 </fieldset>
 </div>
 </div>
