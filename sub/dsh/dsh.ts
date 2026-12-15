@@ -181,7 +181,13 @@ export function dshRun(
     child.stderr.on("data", (c: string) => (stderr += c));
     const timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill(); } catch { /* 已退出 */ }
+      // Electron 主进程下面还挂着子进程：只 kill 外壳会留孤儿，Windows 上连树一起收。
+      try {
+        if (process.platform === "win32" && child.pid) {
+          const r = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
+          if (r.status !== 0) child.kill();
+        } else child.kill();
+      } catch { try { child.kill(); } catch { /* 已退出 */ } }
     }, timeout * 1000);
 
     const finish = (code: number | null, spawnError?: any) => {

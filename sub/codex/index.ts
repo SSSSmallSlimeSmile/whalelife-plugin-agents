@@ -139,7 +139,7 @@ type Config = {
   default_cwd: string;
   /** 连一个已开启监听的 app-server。现在 GUI 不开端口，留空即可。 */
   server_url: string;
-  /** 单次最长跑多少分钟，超时杀掉。 */
+  /** 单次最长跑多少分钟；超过这个数状态里标「超时」（不自动杀，用 codex_stop 停）。 */
   max_minutes: number;
   /** 保留最近多少次运行记录，更旧的清掉。 */
   keep_runs: number;
@@ -413,14 +413,22 @@ export async function apply(ctx: Context) {
     const { createWriteStream } = await import("node:fs");
     const so = createWriteStream(outFile, { flags: "a" });
     const se = createWriteStream(errFile, { flags: "a" });
+    so.on("error", () => { /* 写事件流失败不连累宿主 */ });
+    se.on("error", () => { /* 同上 */ });
     proc.stdout.on("data", (c: any) => so.write(c));
     proc.stderr.on("data", (c: any) => se.write(c));
 
-    proc.on("close", async (code: number | null) => {
-      so.end();
-      se.end();
+    // close 和 error 都可能先到：只收尾一次；spawn 失败（'error' 事件）也要落到 meta，
+    // 否则 unhandled 'error' 会把宿主整个带崩。
+    let finalized = false;
+    const finalize = async (code: number | null, spawnError?: any) => {
+      if (finalized) return;
+      finalized = true;
+      try { so.end(); } catch { /* 已关 */ }
+      try { se.end(); } catch { /* 已关 */ }
       meta.ended = Date.now();
       meta.exit = code;
+      if (spawnError) meta.stderr_tail = String(spawnError?.message ?? spawnError).slice(0, 400);
       try {
         const events = await readFile(outFile, "utf8");
         const m = events.match(/"thread_id":"([0-9a-f-]{36})"/);
@@ -428,12 +436,14 @@ export async function apply(ctx: Context) {
       } catch {
         /* 没有就没有 */
       }
-      meta.stderr_tail = (await tailFile(errFile, 5)).slice(0, 400);
-      await writeMeta(dir, meta);
+      if (!meta.stderr_tail) meta.stderr_tail = (await tailFile(errFile, 5)).slice(0, 400);
+      try { await writeMeta(dir, meta); } catch { /* 写不上也不能抛 */ }
       alive.delete(id);
-      ctx.logger.info(`无头 Codex：${id} 结束 exit=${code}`);
-      await prune(cfg.keep_runs);
-    });
+      ctx.logger.info(`无头 Codex：${id} ${spawnError ? "起不来" : "结束"} exit=${code}`);
+      try { await prune(cfg.keep_runs); } catch { /* 裁剪失败不影响 */ }
+    };
+    proc.on("close", (code: number | null) => { void finalize(code); });
+    proc.on("error", (error: any) => { void finalize(null, error); });
 
     alive.set(id, { proc, meta: meta });
     ctx.logger.info(`无头 Codex：${id} 起 pid=${proc.pid} sandbox=${sandbox} cwd=${work}`);
@@ -762,7 +772,11 @@ export async function apply(ctx: Context) {
         return JSON.stringify({ ok: false, error: "这次已经结束了" });
       }
       try {
-        rec.proc.kill("SIGTERM");
+        const pid = rec.proc?.pid ?? rec.meta.pid;
+        const r = pid
+          ? spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { encoding: "utf8", windowsHide: true })
+          : null;
+        if (!r || r.status !== 0) rec.proc.kill("SIGTERM");
       } catch {
         /* 已经退了 */
       }

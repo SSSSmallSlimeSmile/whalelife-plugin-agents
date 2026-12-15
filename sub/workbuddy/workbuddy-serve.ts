@@ -78,7 +78,16 @@ export async function workbuddyServeStart(
     } catch {
       pid = 0;
     }
-    return { ok: Boolean(c.url), running: true, port, url: c.url, password: c.password, pid, log: logPath };
+    return {
+      ok: Boolean(c.url),
+      running: true,
+      port,
+      url: c.url,
+      password: c.password,
+      pid,
+      log: logPath,
+      error: c.url ? undefined : `端口 ${port} 被占着，但日志里没有登录地址——可能是别的程序占的`,
+    };
   }
 
   const t = findToolchain(cfg);

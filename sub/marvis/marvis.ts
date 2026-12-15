@@ -345,15 +345,21 @@ export function wsConnect(port: number, token: string, host = "127.0.0.1", hands
           `Sec-WebSocket-Version: 13\r\n\r\n`,
       );
     });
+    let headBuf = Buffer.alloc(0);
     s.on("data", (d) => {
       if (!hs) {
-        const i = d.indexOf("\r\n\r\n");
-        if (i < 0) return;
-        const head = d.subarray(0, i).toString();
+        // 握手响应可能被拆成几个 TCP 包：先攒着，别把半个头丢掉干等超时。
+        headBuf = Buffer.concat([headBuf, d]);
+        const i = headBuf.indexOf("\r\n\r\n");
+        if (i < 0) {
+          if (headBuf.length > 65536) fail(new Error("握手响应头太长"));
+          return;
+        }
+        const head = headBuf.subarray(0, i).toString();
         if (!/ 101 /.test(head.split("\r\n")[0] + " ")) return fail(new Error("握手被拒：" + head.split("\r\n")[0]));
         hs = true;
         settled = true;
-        buf = d.subarray(i + 4);
+        buf = headBuf.subarray(i + 4);
         s.setTimeout(0);
         parse();
         resolveP(api);
