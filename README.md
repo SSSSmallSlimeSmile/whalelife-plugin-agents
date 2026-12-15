@@ -1,4 +1,17 @@
-# 无头 Codex（codex）
+# 无头代理（agents）
+
+在「插件管理 → 无头代理」选择子插件。父插件只负责分组。各子插件独立启停，设置保存到各自的 `sub/<名称>/data/config.json`。
+
+| 目录 | 页面 | 工具 | 其他数据 |
+|---|---|---|---|
+| `sub/codex` | `/plugins/agents/codex/` | 见下方 Codex 工具表 | `data/runs/` 和 `data/work/` |
+| `sub/marvis` | `/plugins/agents/marvis/` | `marvis_status`、`marvis_run` | `data/live/` 临时登记 |
+| `sub/antigravity` | `/plugins/agents/antigravity/` | `antigravity_status`、`antigravity_run` | `data/live/` 临时登记 |
+| `sub/workbuddy` | `/plugins/agents/workbuddy/` | 仅页面操作 | `data/` 内的登录服务日志、PID 和脚本 |
+
+Marvis 和 Antigravity 的页面可查看状态、保存设置、发送一句话并等待结果。WorkBuddy 页面可管理登录服务和试用 CLI。Marvis 查询状态和 WorkBuddy 操作向各自页面地址发送 POST 请求，保留末尾的斜杠。
+
+## Codex
 
 让 Codex 在后台干活。不弹窗口、不抢焦点、不模拟键盘、不截图。
 
@@ -6,15 +19,15 @@
 
 **派活，不代跑。** 它有自己的工具表和上下文，我只看得到它最后那几句和事件流。
 
-## 装
+### 安装 Codex
 
 要先装 Codex 本体（Microsoft Store 那个）。插件不下载、不更新它，只负责找、起、收。
 
 exe 路径带版本号（26.1117 → 26.1120），写死会烂，所以从 `Get-AppxPackage` 拿 `InstallLocation`，升级自动跟上。
 
-## 页面与配置
+### 页面与配置
 
-页面：**插件 → 无头 Codex**，几个页签——状态、最近几次、设置、试一句。
+打开「无头 Codex」，在「运行」查看最近的任务，在「设置」修改默认值和网关配置。
 
 | 字段 | 干什么 |
 |---|---|
@@ -22,7 +35,7 @@ exe 路径带版本号（26.1117 → 26.1120），写死会烂，所以从 `Get-
 | 超时 | 只是状态里标出来，不会自动杀进程 |
 | sandbox | 默认 `read-only`；要给 `workspace-write` 它才改得动文件 |
 
-## 工具
+### Codex 工具
 
 | 工具 | 危险 | 干什么 |
 |---|---|---|
