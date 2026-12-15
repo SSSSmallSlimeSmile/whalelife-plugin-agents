@@ -1,6 +1,6 @@
 id: codex
 name: 无头 Codex
 description: 后台执行 Codex 任务，查看运行记录和线程。
-version: 0.3.4
+version: 0.4.0
 apiVersion: "1.0.0"
 depends: [web, tools]

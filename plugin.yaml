@@ -1,7 +1,7 @@
 id: agents
 name: 无头代理
 description: 集中管理 Codex、DSH、Marvis、Antigravity 和 WorkBuddy 子插件。
-version: 0.3.4
+version: 0.4.0
 apiVersion: "1.0.0"
 sub: [codex, dsh, marvis, antigravity, workbuddy]
 console:
