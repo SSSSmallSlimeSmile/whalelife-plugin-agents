@@ -1,16 +1,22 @@
 # 无头 WorkBuddy（CodeBuddy CLI）· 接入说明
 
-WhaleLife 的 `agents/workbuddy` 子插件走 CodeBuddy CLI 的 `-p` 调 WorkBuddy。
+WhaleLife 的 `agents/workbuddy` 子插件调 WorkBuddy。网关（`--serve`）在跑时走 ACP 会话（有 `session_id`、可续聊）；网关不在时退回 CodeBuddy CLI 的 `-p`。
 
 ## WhaleLife 怎么调它
 
 - 命令：`node codebuddy -p "<prompt>" --output-format text`（node 与 CLI 入口按版本目录自动扫，升级能跟上）
 - 环境变量：`CODEBUDDY_FORCE_LITE_WB_BUNDLE=1`、`CODEBUDDY_INTERNET_ENVIRONMENT=internal`、`NO_COLOR=1`
-- 工具：`workbuddy_status`（只读：装在哪、版本、登录态）/ `workbuddy_run`（同步等它说完）
+- 工具：`workbuddy_status`（只读：装在哪、版本、登录态、ACP 网关就绪）/ `workbuddy_run`（同步等它说完；传 `session_id` 就是续聊，省略则新开）
 - 登录态：CLI 自己的存储。2026-12-15 走过一次 ACP `authenticate` 之后，`-p` 就不再报 `Authentication required`
 - 备用的两条：设置里手填 token（走 `CODEBUDDY_AUTH_TOKEN`），或读 `~/.workbuddy/whalelife-token.json` 里的 `authToken`
 
-## 实测到的（2026-12-15，CLI 2.185.0 / 5.13.1）
+## 走哪条路
+
+- 网关在跑且有网关密码（`~/.codebuddy/settings.json` 的 `gateway.password`） → ACP：`connect` → `initialize` → `session/new`（带 `session_id` 就 `session/load`） → `session/prompt` → `DELETE` 关连接；回执带 `session_id` / `resumed` / `stop_reason`
+- 网关没起（或 ACP 半路失败） → 退回 `-p`，那一句没有 `session_id`
+- 页面「会话」区可以列会话（`GET /api/v1/sessions?cwd=*`），选一条填进「续聊会话 id」就接着聊
+
+## 实测到的（2026-12-15 ~ 16，CLI 2.185.0 / 5.13.1）
 
 - `-p` 一句 7–10 秒，回纯文本：「收到」
 - ACP 走 `--serve` 网关的 HTTP：`POST /api/v1/acp/connect` → `POST /api/v1/acp`（`Accept: text/event-stream`）→ `initialize` → `authenticate {methodId:"internal"}` → `session/new` → `session/prompt`，全程 5 秒
@@ -20,5 +26,4 @@ WhaleLife 的 `agents/workbuddy` 子插件走 CodeBuddy CLI 的 `-p` 调 WorkBud
 ## 想请你确认的三件事
 
 1. 登录态过期时，重走一次 ACP `authenticate` 是不是最好的办法？
-2. `-p` 有没有「续同一个会话」的参数？（我们没验过）
-3. 有哪些可用模型、怎么写进 `-p`？（界面里看到 `glm-5v-turbo` 之类，但我们没找到列模型的命令）
+2. 有哪些可用模型、怎么写进 `-p`？（界面里看到 `glm-5v-turbo` 之类，但我们没找到列模型的命令）
