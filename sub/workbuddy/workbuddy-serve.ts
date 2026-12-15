@@ -12,7 +12,7 @@
  * 把这两样抓给页面，点链接进浏览器走登录，凭据落到 ~/.codebuddy，
  * 之后 -p 就能直接派活。宿主不用碰终端。
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, openSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import net from "node:net";
@@ -47,6 +47,31 @@ export function portUp(port: number, host = "127.0.0.1", timeoutMs = 800): Promi
   });
 }
 
+/** 取一个 pid 的命令行。known=false 表示没查成。 */
+function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string } {
+  if (!pid || pid <= 0) return { known: true, alive: false, cmd: "" };
+  for (const sh of ["pwsh", "powershell"]) {
+    const ps =
+      '$p = Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '"; ' +
+      'if ($p) { [pscustomobject]@{ cmd = [string]$p.CommandLine } | ConvertTo-Json -Compress }';
+    let r: any;
+    try {
+      r = spawnSync(sh, ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, timeout: 10000 });
+    } catch {
+      continue;
+    }
+    if (!r || r.error || r.status !== 0) continue;
+    const text = String(r.stdout ?? "").trim();
+    if (!text) return { known: true, alive: false, cmd: "" };
+    try {
+      const j = JSON.parse(text.split(/\r?\n/).pop() ?? text);
+      return { known: true, alive: true, cmd: String(j.cmd ?? "") };
+    } catch {
+      continue;
+    }
+  }
+  return { known: false, alive: false, cmd: "" };
+}
 function readCreds(logPath: string): { url: string; password: string } {
   let text = "";
   try {
@@ -146,6 +171,15 @@ export async function workbuddyServeStop(dataDir: string, port = 8765): Promise<
     pid = 0;
   }
   if (!pid) return { ok: false, note: "没有记录，说明不是这边起的（或已经停了）" };
+  // 先看端口：不在听说明 serve 已经不在了 —— 这时候绝不能按旧 pid 发信号，PID 可能已被系统分给别的程序。
+  if (!(await portUp(port))) {
+    rmSync(pidPath, { force: true });
+    return { ok: true, note: "端口 " + port + " 没在听，serve 已经不在了，记录清掉（没动 pid " + pid + "）" };
+  }
+  const info = procInfo(pid);
+  if (!info.known) return { ok: false, note: "端口 " + port + " 在听，但查不到 pid " + pid + " 的进程身份，没敢动" };
+  if (!info.alive) return { ok: false, note: "端口 " + port + " 在听，但记录的进程 " + pid + " 已经不在了（端口是别的程序占的），没动" };
+  if (!/--serve/i.test(info.cmd)) return { ok: false, note: "进程 " + pid + " 不是这边起的 serve（命令行里没有 --serve），没动" };
   try {
     process.kill(pid);
   } catch {

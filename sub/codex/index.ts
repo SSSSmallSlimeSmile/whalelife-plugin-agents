@@ -244,6 +244,43 @@ type Run = {
 };
 
 const alive = new Map<string, { proc: any; meta: Run }>();
+/** 取一个 pid 的进程身份（命令行、创建时间）。known=false 表示没查成。 */
+function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string; created: number } {
+  if (!pid || pid <= 0) return { known: true, alive: false, cmd: "", created: 0 };
+  for (const sh of ["pwsh", "powershell"]) {
+    const ps =
+      '$e = [datetime]::UnixEpoch; $p = Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '"; ' +
+      'if ($p) { $o = [ordered]@{ cmd = [string]$p.CommandLine; created = [int64](($p.CreationDate.ToUniversalTime() - $e).TotalMilliseconds) }; $o | ConvertTo-Json -Compress }';
+    let r: any;
+    try {
+      r = spawnSync(sh, ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, timeout: 10000 });
+    } catch {
+      continue;
+    }
+    if (!r || r.error || r.status !== 0) continue;
+    const text = String(r.stdout ?? "").trim();
+    if (!text) return { known: true, alive: false, cmd: "", created: 0 };
+    try {
+      const j = JSON.parse(text.split(/\r?\n/).pop() ?? text);
+      return { known: true, alive: true, cmd: String(j.cmd ?? ""), created: Number(j.created) || 0 };
+    } catch {
+      continue;
+    }
+  }
+  return { known: false, alive: false, cmd: "", created: 0 };
+}
+
+/** 这个 pid 还是不是那次运行（meta）起的那个进程？拿不准一律 no / unknown，不去杀。 */
+function sameRunProcess(pid: number, meta: Run): { verdict: "yes" | "no" | "unknown"; why: string } {
+  const info = procInfo(pid);
+  if (!info.known) return { verdict: "unknown", why: "查不到这个 pid 的进程身份" };
+  if (!info.alive) return { verdict: "no", why: "进程已不存在" };
+  if (!info.created) return { verdict: "unknown", why: "拿不到进程创建时间" };
+  const delta = Math.abs(info.created - meta.started);
+  if (delta <= 30000) return { verdict: "yes", why: "创建时间对得上" };
+  if (/codex/i.test(info.cmd) && delta <= 300000) return { verdict: "yes", why: "命令行是 codex、创建时间在 5 分钟内" };
+  return { verdict: "no", why: `创建时间和这次运行开始差 ${Math.round(delta / 1000)} 秒，不像是那次起的进程` };
+}
 
 function nowId(): string {
   const d = new Date();
@@ -773,12 +810,21 @@ export async function apply(ctx: Context) {
       if (!rec) {
         const meta = await readMeta(join(RUNS, id));
         if (!meta) return JSON.stringify({ ok: false, error: `没有这次运行：${id}` });
-        // 插件重载后内存里的进程丢了，按 pid 兜一下。
-        if (meta.pid) {
-          const r = spawnSync("taskkill", ["/PID", String(meta.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
-          return JSON.stringify({ ok: r.status === 0, run_id: id, note: "按 pid 停的：" + String(r.stdout ?? "").trim().slice(0, 120) });
+        // 已经收尾的运行绝不再碰 pid —— 旧 PID 可能已被系统分给别的进程。
+        if (meta.ended || meta.killed) {
+          return JSON.stringify({ ok: false, run_id: id, error: "这次已经结束了，不会再发停止信号" });
         }
-        return JSON.stringify({ ok: false, error: "这次已经结束了" });
+        if (!meta.pid) return JSON.stringify({ ok: false, error: "这次没有记录 pid，已经结束了" });
+        // 插件重载后内存里的进程丢了，按 pid 兜一下 —— 但要先确认那个 pid 还是这次起的进程。
+        const chk = sameRunProcess(meta.pid, meta);
+        if (chk.verdict !== "yes") {
+          return JSON.stringify({ ok: false, run_id: id, error: `没发停止信号：没法确认 pid ${meta.pid} 还是那次运行的进程（${chk.why}）` });
+        }
+        const r = spawnSync("taskkill", ["/PID", String(meta.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
+        return JSON.stringify({ ok: r.status === 0, run_id: id, note: "按 pid 停的：" + String(r.stdout ?? "").trim().slice(0, 120) });
+      }
+      if (!rec.proc || rec.proc.exitCode !== null || rec.proc.signalCode !== null) {
+        return JSON.stringify({ ok: false, run_id: id, error: "这次已经结束了，不会再发停止信号" });
       }
       try {
         const pid = rec.proc?.pid ?? rec.meta.pid;
