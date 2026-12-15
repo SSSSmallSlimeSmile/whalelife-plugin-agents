@@ -456,11 +456,20 @@ export async function apply(ctx: Context) {
     const events = await tailFile(join(dir, "events.jsonl"), 4000);
     const last = (await tailFile(join(dir, "last.txt"), 1)).slice(0, 2000);
     const living = alive.has(meta.id);
+    // 插件 reload 后内存里的进程表丢了：meta 没 ended、但 pid 还活着，就是还在跑，别报成「失败 exit=undefined」。
+    let pidAlive = false;
+    if (!living && !meta.ended && meta.killed !== true && meta.pid) {
+      try { process.kill(meta.pid, 0); pidAlive = true; } catch { pidAlive = false; }
+    }
     const minutes = meta.ended ? (meta.ended - meta.started) / 60000 : (Date.now() - meta.started) / 60000;
     const over = !meta.ended && minutes > cfg.max_minutes;
     return {
       id: meta.id,
-      state: living ? (over ? "超时（可用 codex_stop 停）" : "在跑") : meta.killed ? "已停" : meta.exit === 0 ? "完成" : `失败 exit=${meta.exit}`,
+      state: living || pidAlive
+        ? (over ? "超时（可用 codex_stop 停）" : "在跑")
+        : meta.killed ? "已停"
+        : meta.ended ? (meta.exit === 0 ? "完成" : `失败 exit=${meta.exit}`)
+        : "已中断（进程没了）",
       thread_id: meta.thread_id ?? (() => {
         const m = events.match(/"thread_id":"([0-9a-f-]{36})"/);
         return m ? m[1] : null;
