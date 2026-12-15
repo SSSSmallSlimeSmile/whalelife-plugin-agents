@@ -84,8 +84,9 @@ export async function apply(ctx: Context) {
       if (typeof args?.model === "string" && args.model.trim()) use.model = args.model.trim();
       const t = Number(args?.timeout_seconds);
       if (t > 0) use.timeout_seconds = Math.min(1800, Math.floor(t));
+      const sessionId = typeof args?.session_id === "string" ? args.session_id.trim() : "";
       const t0 = Date.now();
-      const r = await antigravityAsk(use, prompt);
+      const r = await antigravityAsk(use, prompt, sessionId ? { sessionId } : undefined);
       await recordRun(prompt, r, t0);
       if (r.ok && r.version && r.version !== cfg.version_seen) {
         cfg = { ...cfg, version_seen: r.version };
@@ -117,6 +118,10 @@ export async function apply(ctx: Context) {
         prompt: { type: "string", description: "要它做什么" },
         model: { type: "string", description: "flash_lite / flash / pro / 具体模型 id，省略按配置" },
         timeout_seconds: { type: "integer", description: "最多等几秒，默认按配置的 240" },
+        session_id: {
+          type: "string",
+          description: "已有会话 id（上次返回的 conversation_id）；给了就在那个会话里续聊（send-message --as-user），不给就新开",
+        },
       },
       required: ["prompt"],
     },
@@ -216,6 +221,7 @@ export async function apply(ctx: Context) {
   </fieldset>
   <fieldset><legend>试一句</legend>
     <input id="agprompt" type="text" placeholder="写下要交给 Antigravity 的任务">
+    <input id="agsession" type="text" placeholder="续聊：填已有会话 id（留空新开）">
     <button id="agrun" type="button">发</button>
     <div id="agout" class="hint" style="white-space:pre-wrap"></div>
   </fieldset>
@@ -277,8 +283,12 @@ async function agrun(){
   if(!p){agshow("先写一句");return;}
   const b=$("agrun");b.disabled=true;agshow("等它说…");
   try{
-    const r=await fetch("/plugins/agents/antigravity/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt:p})});
+    const body={prompt:p};
+    const sid=$("agsession").value.trim();
+    if(sid) body.session_id=sid;
+    const r=await fetch("/plugins/agents/antigravity/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const j=await r.json();
+    if(j.conversation_id){const sEl=$("agsession");if(sEl&&!sEl.value.trim())sEl.value=j.conversation_id;}
     agshow(j.ok?((j.seconds?"("+j.seconds+"s) ":"")+j.answer):("失败："+(j.error||"未知")));
   }catch(e){agshow("失败："+e);}
   finally{b.disabled=false;}

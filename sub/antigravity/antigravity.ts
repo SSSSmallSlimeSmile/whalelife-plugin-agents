@@ -325,34 +325,106 @@ export type AntigravityResult = {
   error?: string;
 };
 
-/** 派一句，等它说完，把最后一段回答拿回来。 */
-export async function antigravityAsk(cfg: AntigravityConfig, prompt: string): Promise<AntigravityResult> {
+/** 续聊：跑 agentapi send-message --as-user，把这一句发进已有会话。
+ *  它可能一直挂着等回答，所以最多等 3 秒就放它去，回答靠轮询 db。 */
+function sendMessage(exe: string, daemon: Daemon, id: string, prompt: string, _cfg: AntigravityConfig): Promise<void> {
+  return new Promise((resolve, reject) => {
+    // 实测（2.41.1）：--as-user 只有 sidecar（计划任务那类）能用，外部 CLI 调必被拒
+    // （"--as-user can only be used by a sidecar"）；--model 也只能配 --as-user 用。
+    // 所以续聊只用最朴素的 `send-message <id> <content>`；它会触发那条会话继续回答。
+    const args = ["agentapi", "send-message", id, prompt];
+    const env = {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${daemon.port}`,
+      ANTIGRAVITY_CSRF_TOKEN: daemon.csrf,
+    };
+    const child = spawn(exe, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let err = "";
+    let out = "";
+    let settled = false;
+    const settle = (e?: Error) => {
+      if (settled) return;
+      settled = true;
+      e ? reject(e) : resolve();
+    };
+    child.stdout.on("data", (d: Buffer) => {
+      out += d.toString("utf8");
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      err += d.toString("utf8");
+    });
+    child.on("error", (e) => settle(new Error(`起不来 language_server：${e.message}`)));
+    child.on("close", (code) => {
+      if (code === 0) settle();
+      else {
+        const detail = (err || out).trim().replace(/\s+/g, " ").slice(0, 300);
+        settle(new Error(`send-message 退出码 ${code}${detail ? "：" + detail : ""}`));
+      }
+    });
+    setTimeout(() => {
+      try {
+        child.unref();
+      } catch {
+        /* 已经退了 */
+      }
+      settle();
+    }, 3000).unref?.();
+  });
+}
+
+/** 派一句，等它说完，把最后一段回答拿回来。
+ *  opts.sessionId 给了就在那个已有会话里续发（agentapi send-message --as-user），不给就新开。 */
+export async function antigravityAsk(
+  cfg: AntigravityConfig,
+  prompt: string,
+  opts?: { sessionId?: string },
+): Promise<AntigravityResult> {
   const exe = findExe(cfg.install_dir);
   if (!exe) return { ok: false, error: "没找到 language_server.exe。Antigravity 装了没有？" };
   const daemon = findDaemon(cfg);
   if (!daemon) return { ok: false, error: "没找到活着的 Antigravity daemon。先把 IDE 开起来。" };
 
   const t0 = Date.now();
+  const sessionId = typeof opts?.sessionId === "string" ? opts.sessionId.trim() : "";
   let id: string;
-  try {
-    const r = await startConversation(exe, daemon, prompt, cfg);
-    id = r.id;
-  } catch (e: any) {
-    return { ok: false, error: e?.message ?? String(e) };
+  let fromIdx = 0; // 续聊时只看新增的步，不看旧回答
+  let maxIdx = -1;
+  if (sessionId) {
+    id = sessionId;
+    const dbFile0 = join(antigravityHome(), "conversations", `${id}.db`);
+    if (!existsSync(dbFile0)) {
+      return { ok: false, error: `找不到会话 ${id} 的数据库（~/.gemini/antigravity/conversations/${id}.db）` };
+    }
+    try {
+      const rows = readSteps(dbFile0);
+      if (rows.length) {
+        maxIdx = rows[rows.length - 1].idx;
+        fromIdx = maxIdx + 1;
+      }
+      await sendMessage(exe, daemon, id, prompt, cfg);
+    } catch (e: any) {
+      return { ok: false, conversation_id: id, error: e?.message ?? String(e) };
+    }
+  } else {
+    try {
+      const r = await startConversation(exe, daemon, prompt, cfg);
+      id = r.id;
+    } catch (e: any) {
+      return { ok: false, error: e?.message ?? String(e) };
+    }
   }
 
   const dbFile = join(antigravityHome(), "conversations", `${id}.db`);
   const deadline = t0 + cfg.timeout_seconds * 1000;
   let lastText: string | null = null;
   let lastTextAt = 0;
-  let maxIdx = -1;
 
   // 轮询：等到有文本回答，且之后 1.2 秒没有新动静，认为说完了。
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 300));
     let rows: StepRow[] = [];
     try {
-      rows = readSteps(dbFile);
+      rows = readSteps(dbFile, fromIdx);
     } catch {
       continue; // db 可能刚建、还在锁
     }
