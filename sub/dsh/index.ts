@@ -211,7 +211,24 @@ export async function apply(ctx: Context) {
       }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<title>无头 DSH</title><link rel="stylesheet" href="/ui/styles.css"></head><body>
+<title>无头 DSH</title><link rel="stylesheet" href="/ui/styles.css">
+<style>
+.md-view{margin-top:8px;max-height:560px;overflow:auto;border:1px solid rgba(127,127,127,.25);border-radius:6px;padding:12px 16px;font-size:13px;line-height:1.75}
+.md-view h1{font-size:18px;margin:0 0 8px}
+.md-view h2{font-size:15px;margin:16px 0 6px;padding-bottom:4px;border-bottom:1px solid rgba(127,127,127,.2)}
+.md-view h3{font-size:14px;margin:12px 0 4px}
+.md-view p{margin:6px 0}
+.md-view ul,.md-view ol{margin:6px 0;padding-left:22px}
+.md-view li{margin:2px 0}
+.md-view code{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:rgba(127,127,127,.14);padding:1px 4px;border-radius:4px}
+.md-view pre.md-code{margin:8px 0;padding:10px 12px;overflow:auto;background:rgba(127,127,127,.1);border:1px solid rgba(127,127,127,.2);border-radius:6px}
+.md-view pre.md-code code{background:none;padding:0;white-space:pre}
+.md-view blockquote{margin:8px 0;padding:4px 12px;border-left:3px solid rgba(127,127,127,.35);opacity:.88}
+.md-view hr{border:0;border-top:1px solid rgba(127,127,127,.25);margin:12px 0}
+.md-view a{color:var(--accent,#6158d9)}
+details.md-raw{margin-top:10px}
+details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
+</style></head><body>
 <div class="panel">
 <div class="panel-header">
   <div class="tabs" id="tabs">
@@ -279,7 +296,8 @@ export async function apply(ctx: Context) {
   <fieldset><legend>接入说明（喂给 DSH 用）</legend>
     <p class="hint">这一段是给 DSH 自己看的对齐说明：这边怎么调它、实测到哪些行为、想请它确认什么。复制下面整段，贴到 DSH 的对话框里。</p>
     <div class="row"><div><button id="docCopy" type="button">复制全文</button></div><span id="docMsg" class="hint"></span></div>
-    <pre id="readmetext" style="white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;max-height:520px;overflow:auto;border:1px solid rgba(127,127,127,.25);border-radius:6px;padding:10px;margin-top:8px">${esc(readme)}</pre>
+    <div id="docview" class="md-view"></div>
+    <details class="md-raw"><summary>看原文（Markdown）</summary><pre id="readmetext" style="white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;max-height:520px;overflow:auto;border:1px solid rgba(127,127,127,.25);border-radius:6px;padding:10px;margin-top:8px">${esc(readme)}</pre></details>
   </fieldset>
 </section>
 </div>
@@ -345,6 +363,36 @@ $("dscheck").onclick=dsload;
 $("dsrun").onclick=dsrun;
 dsload();
 dsRuns();
+function mdRender(src){
+  const esc=(s)=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const inline=(t)=>esc(t)
+    .replace(/\`([^\`]+)\`/g,"<code>$1</code>")
+    .replace(/\\*\\*([^*]+)\\*\\*/g,"<strong>$1</strong>")
+    .replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>');
+  const lines=String(src||"").replace(/\\r\\n?/g,"\\n").split("\\n");
+  const out=[]; let i=0; let inCode=false; let code=[];
+  while(i<lines.length){
+    const l=lines[i];
+    if(/^\`\`\`/.test(l)){
+      if(!inCode){ inCode=true; code=[]; }
+      else { inCode=false; out.push('<pre class="md-code"><code>'+esc(code.join("\\n"))+'</code></pre>'); }
+      i++; continue;
+    }
+    if(inCode){ code.push(l); i++; continue; }
+    if(/^#{1,6}\\s/.test(l)){ const n=l.match(/^#+/)[0].length; out.push("<h"+n+">"+inline(l.replace(/^#+\\s*/,""))+"</h"+n+">"); i++; continue; }
+    if(/^\\s*[-*]\\s+/.test(l)){ const items=[]; while(i<lines.length&&/^\\s*[-*]\\s+/.test(lines[i])){ items.push("<li>"+inline(lines[i].replace(/^\\s*[-*]\\s+/,""))+"</li>"); i++; } out.push("<ul>"+items.join("")+"</ul>"); continue; }
+    if(/^\\s*\\d+\\.\\s+/.test(l)){ const items=[]; while(i<lines.length&&/^\\s*\\d+\\.\\s+/.test(lines[i])){ items.push("<li>"+inline(lines[i].replace(/^\\s*\\d+\\.\\s+/,""))+"</li>"); i++; } out.push("<ol>"+items.join("")+"</ol>"); continue; }
+    if(/^>/.test(l)){ const q=[]; while(i<lines.length&&/^>/.test(lines[i])){ q.push(lines[i].replace(/^>\\s?/,"")); i++; } out.push("<blockquote>"+q.map(inline).join("<br>")+"</blockquote>"); continue; }
+    if(/^\\s*---\\s*$/.test(l)){ out.push("<hr>"); i++; continue; }
+    if(!l.trim()){ i++; continue; }
+    const para=[l]; i++;
+    while(i<lines.length&&lines[i].trim()&&!/^(#{1,6}\\s|\`\`\`|>|\\s*[-*]\\s+|\\s*\\d+\\.\\s+|---)/.test(lines[i])){ para.push(lines[i]); i++; }
+    out.push("<p>"+para.map(inline).join("<br>")+"</p>");
+  }
+  if(inCode) out.push('<pre class="md-code"><code>'+esc(code.join("\\n"))+"</code></pre>");
+  return '<div class="md-body">'+out.join("")+"</div>";
+}
+$("docview").innerHTML=mdRender($("readmetext").textContent);
 $("docCopy").onclick=async()=>{
   const t=$("readmetext").textContent;
   try{ await navigator.clipboard.writeText(t); $("docMsg").textContent="已复制，贴给 DSH 吧"; }

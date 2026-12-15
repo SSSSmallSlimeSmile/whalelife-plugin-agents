@@ -8,9 +8,9 @@
 | `sub/dsh` | `/plugins/agents/dsh/` | `dsh_status`、`dsh_run` | `data/runs/` 和 `data/work/` |
 | `sub/marvis` | `/plugins/agents/marvis/` | `marvis_status`、`marvis_run` | `data/live/` 临时登记 |
 | `sub/antigravity` | `/plugins/agents/antigravity/` | `antigravity_status`、`antigravity_run` | `data/live/` 临时登记 |
-| `sub/workbuddy` | `/plugins/agents/workbuddy/` | 仅页面操作 | `data/` 内的登录服务日志、PID 和脚本 |
+| `sub/workbuddy` | `/plugins/agents/workbuddy/` | `workbuddy_status`、`workbuddy_run` | `data/runs/` 和 `data/live/` |
 
-Marvis 和 Antigravity 的页面可查看状态、保存设置、发送一句话并等待结果。WorkBuddy 页面可管理登录服务和试用 CLI。Marvis 查询状态和 WorkBuddy 操作向各自页面地址发送 POST 请求，保留末尾的斜杠。
+五个子插件页都是「运行 / 设置 / 接入说明」三页签（接入说明会把各自的 README 渲染成文档，并带一键复制原文）：运行页有状态、试一句、最近几次、续聊；设置页保存到各自的 `data/config.json`；接入说明里的 README 是整段贴给对应 agent 对齐用的。Marvis 查询状态和 WorkBuddy 操作向各自页面地址发送 POST 请求，保留末尾的斜杠。
 
 ## Codex
 
@@ -62,7 +62,7 @@ DeepSeek Harness 的 headless CLI（`D:\DSH\DeepSeek Harness.exe` + `--expose-in
 
 ## 页面
 
-父插件页 `/plugins/agents/` 是总览：每个子插件一张卡（版本、说明、最近一次）。五个子插件页都是「运行 / 设置」两页签：运行页有状态、试一句、最近几次，设置页保存到各自的 `data/config.json`。最近几次记在各自的 `data/runs/`（codex 是每次一个目录，其余是 `<id>.json`）。
+父插件页 `/plugins/agents/` 是总览：每个子插件一张卡（色块、版本、状态徽章、说明、工具名、最近一次）。五个子插件页都是「运行 / 设置 / 接入说明」三页签：运行页有状态、试一句、最近几次（可续聊），设置页保存到各自的 `data/config.json`，接入说明渲染各自 README 并带「复制全文」。最近几次记在各自的 `data/runs/`（codex 是每次一个目录，其余是 `<id>.json`）。
 
 ## 会话在哪，以及为什么界面里看不到
 

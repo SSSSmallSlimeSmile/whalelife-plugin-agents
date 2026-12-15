@@ -23,7 +23,7 @@ WhaleLife 的 `agents/workbuddy` 子插件调 WorkBuddy。网关（`--serve`）�
 - `authenticate` 会回一个 `_codebuddy.ai/authUrl` 授权页；授权完成后登录态由 CLI 自己保存，之后 `-p` 也通了
 - `--acp` 走 stdio 在这版 lite 包里没有输出（退出码 0），所以上面走的是 serve 的 HTTP
 
-## 想请你确认的三件事
+## 想请你确认的两件事
 
 1. 登录态过期时，重走一次 ACP `authenticate` 是不是最好的办法？
 2. 有哪些可用模型、怎么写进 `-p`？（界面里看到 `glm-5v-turbo` 之类，但我们没找到列模型的命令）
