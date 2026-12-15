@@ -839,6 +839,19 @@ export async function apply(ctx: Context) {
       const found = findExe(cfg);
       if (!found) return reply(400, { ok: false, error: "没找到 codex.exe" });
       const r = await listCodexThreads(found.path, 30);
+      if (r.ok && Array.isArray(r.items)) {
+        const runs = await Promise.all((await listRuns()).slice(0, 60).map((x) => describe(x)));
+        const byThread = new Map<string, any>();
+        for (const run of runs) if (run.thread_id) byThread.set(String(run.thread_id), run);
+        for (const t of r.items) {
+          const run = byThread.get(String(t.id));
+          if (!run) continue;
+          t.runId = run.id;
+          t.state = run.state;
+          t.minutes = run.minutes;
+          t.answer = run.answer ?? null;
+        }
+      }
       return reply(200, r);
     } catch (error: any) {
       return reply(500, { ok: false, error: error?.message ?? String(error) });
@@ -939,8 +952,8 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     <p class="hint">这条插件让 Codex 在后台干活：不弹窗口、不抢焦点、不模拟键盘。跑出来的线程在 Codex 应用里也能打开，接着聊。</p>
     <p class="hint">可执行文件：${found ? `<code>${esc(found.path)}</code>（${found.from === "appx" ? "自动找到" : "手填的"}）` : `<b style="color:#c00">没找到</b>，去「设置」页填路径`}</p>
   </fieldset>
-  <fieldset><legend>最近几次</legend>
-    <div id="runs" class="hint">读取中…</div>
+  <fieldset id="runsBox" hidden><legend>没有生成线程的运行</legend>
+    <div id="runs" class="hint"></div>
   </fieldset>
   <fieldset><legend>续聊一个已有线程</legend>
     <label for="resumeid">线程 id（uuid）</label>
@@ -948,7 +961,7 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     <label for="resumeprompt">接着说…</label>
     <textarea id="resumeprompt" rows="2" placeholder="要对这条线程说什么"></textarea>
     <div class="row"><div><button id="resumego" type="button">派它续聊</button></div><span id="resumemsg" class="hint"></span></div>
-    <p class="hint">走 <code>codex exec resume &lt;id&gt;</code>，后台跑、不等它跑完；跑完在「最近几次」里看。</p>
+    <p class="hint">走 <code>codex exec resume &lt;id&gt;</code>，后台跑、不等它跑完；跑完在下面「Codex 线程」里看。</p>
   </fieldset>
   <fieldset><legend>Codex 线程（exec）</legend>
     <div class="row"><div><button id="threload" type="button">刷新</button></div><span id="thmsg" class="hint"></span></div>
@@ -1071,15 +1084,17 @@ async function loadRuns(){
   try{
     const r=await fetch("/plugins/agents/codex/runs",{method:"POST"});
     const j=await r.json();
-    const box=$("runs");
-    if(!j.ok){box.textContent="读取失败";return;}
-    if(!j.items.length){box.textContent="还没有跑过。";return;}
-    box.innerHTML=j.items.map(x=>
-      "<div style=\\"border-bottom:1px solid #eee;padding:8px 0\\"><b>"+x.id+"</b> · "+x.state+
-      " · "+x.minutes+" 分钟"+(x.thread_id?" · 线程 "+x.thread_id.slice(0,8):"")+
-      "<div style=\\"color:#666;margin-top:4px\\">"+x.prompt.replace(/</g,"&lt;").slice(0,120)+"</div>"+
-      (x.answer?"<div style=\\"margin-top:4px\\">"+x.answer.replace(/</g,"&lt;").slice(0,300)+"</div>":"")+
-      "</div>").join("");
+    const box=$("runs"),wrap=$("runsBox");
+    if(!j.ok){wrap.hidden=true;return;}
+    const items=(j.items||[]).filter(x=>!x.thread_id);
+    if(!items.length){wrap.hidden=true;return;}
+    wrap.hidden=false;
+    box.innerHTML=items.map(x=>
+      '<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+x.id+'</b> · '+x.state+
+      ' · '+x.minutes+' 分钟'+
+      '<div style="color:#666;margin-top:4px">'+String(x.prompt||"").replace(/</g,"&lt;").slice(0,120)+'</div>'+
+      (x.answer?'<div style="margin-top:4px">'+String(x.answer).replace(/</g,"&lt;").slice(0,300)+'</div>':'')+
+      '</div>').join("");
   }catch(e){$("runs").textContent="读取失败："+e;}
 }
 loadRuns();
@@ -1094,10 +1109,13 @@ async function loadThreads(){
     if(!j.items||!j.items.length){box.textContent="还没有 exec 线程。";return;}
     box.innerHTML=j.items.map(x=>{
       const t=x.updatedAt?new Date(x.updatedAt*1000).toLocaleString():"";
+      const st=x.state?(' · <span style="color:'+(/失败|超时/.test(x.state)?'#c00':'#0a6')+'">'+x.state+'</span>'):'';
       return '<div style="border-bottom:1px solid #eee;padding:6px 0">'+
         '<div>'+String(x.preview||"(无预览)").replace(/</g,"&lt;").slice(0,130)+'</div>'+
-        '<div style="color:#666;font-size:12px">'+t+(x.model?' · '+x.model:'')+(x.reasoningEffort?' · '+x.reasoningEffort:'')+' · '+String(x.id).slice(0,8)+
-        ' <button type="button" data-tid="'+x.id+'" onclick="useThread(this.dataset.tid)">续聊</button></div></div>';
+        '<div style="color:#666;font-size:12px">'+t+(x.model?' · '+x.model:'')+(x.reasoningEffort?' · '+x.reasoningEffort:'')+st+' · '+String(x.id).slice(0,8)+
+        ' <button type="button" data-tid="'+x.id+'" onclick="useThread(this.dataset.tid)">续聊</button></div>'+
+        (x.answer?'<div style="color:#444;font-size:12px;margin-top:3px">'+String(x.answer).replace(/</g,"&lt;").slice(0,160)+'</div>':'')+
+        '</div>';
     }).join("");
   }catch(e){box.textContent="读取失败："+e;}
 }
@@ -1112,7 +1130,7 @@ $("resumego").onclick=async()=>{
     const r=await fetch("/plugins/agents/codex/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const j=await r.json();
     $("resumemsg").textContent=j.ok?("已派 "+j.run_id+"，后台跑"):("失败："+(j.error||"未知"));
-    if(j.ok){$("resumeprompt").value="";setTimeout(()=>{if(typeof loadRuns==="function")loadRuns();},1500);}
+    if(j.ok){$("resumeprompt").value="";setTimeout(()=>{if(typeof loadRuns==="function")loadRuns();if(typeof loadThreads==="function")loadThreads();},1500);}
   }catch(e){$("resumemsg").textContent="失败："+e;}
   finally{$("resumego").disabled=false;}
 };
