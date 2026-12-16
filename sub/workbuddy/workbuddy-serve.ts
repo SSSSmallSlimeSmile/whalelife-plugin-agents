@@ -73,17 +73,18 @@ function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string; c
   return { known: false, alive: false, cmd: "", created: 0 };
 }
 
-/** wb-serve.pid 现在记 { pid, at }（at = 起它的时刻）。老的纯数字文件读成 at:0 = 没法确认。 */
-function readServePid(pidPath: string): { pid: number; at: number } {
+/** wb-serve.pid 记 { pid, created }：created 是「起它之后系统报告的进程创建时间」（毫秒）。
+ *  停止前拿它精确比对；老格式（纯数字 / 只有 at）读成 created:0 = 没法确认。 */
+function readServePid(pidPath: string): { pid: number; created: number } {
   try {
     const raw = readFileSync(pidPath, "utf8").trim();
     if (raw.startsWith("{")) {
       const j = JSON.parse(raw);
-      return { pid: Number(j.pid) || 0, at: Number(j.at) || 0 };
+      return { pid: Number(j.pid) || 0, created: Number(j.created) || 0 };
     }
-    return { pid: Number(raw) || 0, at: 0 };
+    return { pid: Number(raw) || 0, created: 0 };
   } catch {
-    return { pid: 0, at: 0 };
+    return { pid: 0, created: 0 };
   }
 }
 function readCreds(logPath: string): { url: string; password: string } {
@@ -144,7 +145,17 @@ export async function workbuddyServeStart(
     },
   );
   child.unref();
-  if (child.pid) writeFileSync(pidPath, JSON.stringify({ pid: child.pid, at: Date.now() }), "utf8");
+  // 起手先记 pid。created 要等问过系统（Win32_Process 的创建时间）再回填——
+  // 停止时拿它「精确相等」比对，不再用容差去猜是不是同一个进程。
+  if (child.pid) writeFileSync(pidPath, JSON.stringify({ pid: child.pid, created: 0, at: Date.now() }), "utf8");
+  let serveCreated = 0;
+  if (child.pid) {
+    const pi = procInfo(child.pid);
+    if (pi.known && pi.alive && pi.created) {
+      serveCreated = pi.created;
+      writeFileSync(pidPath, JSON.stringify({ pid: child.pid, created: serveCreated }), "utf8");
+    }
+  }
 
   // 最多等 25 秒：端口通 + 日志里出现 Web UI 行
   const deadline = Date.now() + 25000;
@@ -153,7 +164,16 @@ export async function workbuddyServeStart(
     const up = await portUp(port);
     if (up) {
       const c = readCreds(logPath);
-      if (c.url) return { ok: true, running: true, port, url: c.url, password: c.password, pid: child.pid ?? 0, log: logPath };
+      if (c.url) {
+        if (!serveCreated && child.pid) {
+          const pi = procInfo(child.pid);
+          if (pi.known && pi.alive && pi.created) {
+            serveCreated = pi.created;
+            writeFileSync(pidPath, JSON.stringify({ pid: child.pid, created: serveCreated }), "utf8");
+          }
+        }
+        return { ok: true, running: true, port, url: c.url, password: c.password, pid: child.pid ?? 0, log: logPath };
+      }
     }
   }
   const c = readCreds(logPath);
@@ -187,8 +207,8 @@ export async function workbuddyServeStop(dataDir: string, port = 8765): Promise<
   if (!/--serve/i.test(info.cmd)) return { ok: false, note: "进程 " + pid + " 不是这边起的 serve（命令行里没有 --serve），没动" };
   // 到这儿还不够：别的实例的 --serve 也可能撞上同一个 pid 和端口。
   // 起它的时候记了时刻，拿进程创建时间来对 —— 对不上就是别的进程，只提示，不发信号。
-  if (!rec.at || !info.created || Math.abs(info.created - rec.at) > 5000) {
-    const why = !rec.at ? "pid 文件是老格式，没记创建时间" : "进程创建时间和记录对不上";
+  if (!rec.created || !info.created || info.created !== rec.created) {
+    const why = !rec.created ? "pid 文件没记创建时间（老格式，或起的时候没读到）" : "进程创建时间和记录不相等";
     return {
       ok: false,
       note: "端口 " + port + " 在听，pid " + pid + " 也带着 --serve，但没法确认它就是这边起的那个（" + why + "），没发信号。若确定，请手动结束它。",
