@@ -47,13 +47,13 @@ export function portUp(port: number, host = "127.0.0.1", timeoutMs = 800): Promi
   });
 }
 
-/** 取一个 pid 的命令行。known=false 表示没查成。 */
-function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string } {
-  if (!pid || pid <= 0) return { known: true, alive: false, cmd: "" };
+/** 取一个 pid 的命令行和创建时间。known=false 表示没查成。 */
+function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string; created: number } {
+  if (!pid || pid <= 0) return { known: true, alive: false, cmd: "", created: 0 };
   for (const sh of ["pwsh", "powershell"]) {
     const ps =
-      '$p = Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '"; ' +
-      'if ($p) { [pscustomobject]@{ cmd = [string]$p.CommandLine } | ConvertTo-Json -Compress }';
+      '$e = [datetime]::new(1970,1,1,0,0,0,[System.DateTimeKind]::Utc); $p = Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '"; ' +
+      'if ($p) { $o = [ordered]@{ cmd = [string]$p.CommandLine; created = [int64](($p.CreationDate.ToUniversalTime() - $e).TotalMilliseconds) }; $o | ConvertTo-Json -Compress }';
     let r: any;
     try {
       r = spawnSync(sh, ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, timeout: 10000 });
@@ -62,15 +62,29 @@ function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string } 
     }
     if (!r || r.error || r.status !== 0) continue;
     const text = String(r.stdout ?? "").trim();
-    if (!text) return { known: true, alive: false, cmd: "" };
+    if (!text) return { known: true, alive: false, cmd: "", created: 0 };
     try {
       const j = JSON.parse(text.split(/\r?\n/).pop() ?? text);
-      return { known: true, alive: true, cmd: String(j.cmd ?? "") };
+      return { known: true, alive: true, cmd: String(j.cmd ?? ""), created: Number(j.created) || 0 };
     } catch {
       continue;
     }
   }
-  return { known: false, alive: false, cmd: "" };
+  return { known: false, alive: false, cmd: "", created: 0 };
+}
+
+/** wb-serve.pid 现在记 { pid, at }（at = 起它的时刻）。老的纯数字文件读成 at:0 = 没法确认。 */
+function readServePid(pidPath: string): { pid: number; at: number } {
+  try {
+    const raw = readFileSync(pidPath, "utf8").trim();
+    if (raw.startsWith("{")) {
+      const j = JSON.parse(raw);
+      return { pid: Number(j.pid) || 0, at: Number(j.at) || 0 };
+    }
+    return { pid: Number(raw) || 0, at: 0 };
+  } catch {
+    return { pid: 0, at: 0 };
+  }
 }
 function readCreds(logPath: string): { url: string; password: string } {
   let text = "";
@@ -97,12 +111,7 @@ export async function workbuddyServeStart(
   const already = await portUp(port);
   if (already) {
     const c = readCreds(logPath);
-    let pid = 0;
-    try {
-      pid = Number(readFileSync(pidPath, "utf8").trim()) || 0;
-    } catch {
-      pid = 0;
-    }
+    const pid = readServePid(pidPath).pid;
     return {
       ok: Boolean(c.url),
       running: true,
@@ -135,7 +144,7 @@ export async function workbuddyServeStart(
     },
   );
   child.unref();
-  if (child.pid) writeFileSync(pidPath, String(child.pid), "utf8");
+  if (child.pid) writeFileSync(pidPath, JSON.stringify({ pid: child.pid, at: Date.now() }), "utf8");
 
   // 最多等 25 秒：端口通 + 日志里出现 Web UI 行
   const deadline = Date.now() + 25000;
@@ -164,12 +173,8 @@ export async function workbuddyServeStart(
 /** 停掉自己起的那个 serve。只认记录里的 pid，不猜。 */
 export async function workbuddyServeStop(dataDir: string, port = 8765): Promise<{ ok: boolean; note: string }> {
   const pidPath = join(dataDir, "wb-serve.pid");
-  let pid = 0;
-  try {
-    pid = Number(readFileSync(pidPath, "utf8").trim()) || 0;
-  } catch {
-    pid = 0;
-  }
+  const rec = readServePid(pidPath);
+  const pid = rec.pid;
   if (!pid) return { ok: false, note: "没有记录，说明不是这边起的（或已经停了）" };
   // 先看端口：不在听说明 serve 已经不在了 —— 这时候绝不能按旧 pid 发信号，PID 可能已被系统分给别的程序。
   if (!(await portUp(port))) {
@@ -180,6 +185,15 @@ export async function workbuddyServeStop(dataDir: string, port = 8765): Promise<
   if (!info.known) return { ok: false, note: "端口 " + port + " 在听，但查不到 pid " + pid + " 的进程身份，没敢动" };
   if (!info.alive) return { ok: false, note: "端口 " + port + " 在听，但记录的进程 " + pid + " 已经不在了（端口是别的程序占的），没动" };
   if (!/--serve/i.test(info.cmd)) return { ok: false, note: "进程 " + pid + " 不是这边起的 serve（命令行里没有 --serve），没动" };
+  // 到这儿还不够：别的实例的 --serve 也可能撞上同一个 pid 和端口。
+  // 起它的时候记了时刻，拿进程创建时间来对 —— 对不上就是别的进程，只提示，不发信号。
+  if (!rec.at || !info.created || Math.abs(info.created - rec.at) > 5000) {
+    const why = !rec.at ? "pid 文件是老格式，没记创建时间" : "进程创建时间和记录对不上";
+    return {
+      ok: false,
+      note: "端口 " + port + " 在听，pid " + pid + " 也带着 --serve，但没法确认它就是这边起的那个（" + why + "），没发信号。若确定，请手动结束它。",
+    };
+  }
   try {
     process.kill(pid);
   } catch {
@@ -203,12 +217,7 @@ export async function workbuddyServeStatus(dataDir: string, port = 8765): Promis
   const running = await portUp(port);
   if (!running) return { ok: true, running: false, port, url: "", password: "", pid: 0, log: logPath };
   const c = readCreds(logPath);
-  let pid = 0;
-  try {
-    pid = Number(readFileSync(join(dataDir, "wb-serve.pid"), "utf8").trim()) || 0;
-  } catch {
-    pid = 0;
-  }
+  const pid = readServePid(join(dataDir, "wb-serve.pid")).pid;
   return { ok: true, running: true, port, url: c.url, password: c.password, pid, log: logPath };
 }
 

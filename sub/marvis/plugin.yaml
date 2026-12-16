@@ -1,6 +1,6 @@
 id: marvis
 name: 无头 Marvis
 description: 通过本机 Marvis 网关派发任务并等待回答。
-version: 0.4.1
+version: 0.4.2
 apiVersion: "1.0.0"
 depends: [web, tools]
