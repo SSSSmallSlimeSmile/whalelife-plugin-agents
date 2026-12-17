@@ -148,6 +148,11 @@ export function findToolchain(cfg: WorkBuddyConfig): {
       }
     }
   }
+  if (!node && process.platform !== "win32") {
+    // 非 Windows：没那套 node.exe 版本目录。宿主自己就是 node，跑它的 .mjs CLI 没问题。
+    node = process.execPath;
+    node_from = "scan";
+  }
 
   let cli = existsSync(cfg.cli_js) ? cfg.cli_js : "";
   let cli_from: "config" | "scan" | "" = cli ? "config" : "";
@@ -166,6 +171,18 @@ export function findToolchain(cfg: WorkBuddyConfig): {
       }
     }
     if (cli) break;
+  }
+  if (!cli && process.platform !== "win32") {
+    // Linux 上 WorkBuddy 的目录结构不一样：到 PATH 里找找 codebuddy。
+    for (const dir of (process.env.PATH ?? "").split(":")) {
+      if (!dir) continue;
+      const p = join(dir, "codebuddy");
+      if (existsSync(p)) {
+        cli = p;
+        cli_from = "scan";
+        break;
+      }
+    }
   }
 
   return { node, cli, version, node_from, cli_from };

@@ -47,9 +47,26 @@ export function portUp(port: number, host = "127.0.0.1", timeoutMs = 800): Promi
   });
 }
 
+/** 非 Windows（Linux）：从 /proc 读命令行和创建时间。没有 Win32_Process 可用。 */
+function procInfoPosix(pid: number): { known: boolean; alive: boolean; cmd: string; created: number } {
+  try {
+    const cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const ticks = Number(after[19]);
+    const btime = Number(/(?:^|\n)btime (\d+)/.exec(readFileSync("/proc/stat", "utf8"))?.[1] ?? 0);
+    const created = btime && Number.isFinite(ticks) && ticks > 0 ? Math.round((btime + ticks / 100) * 1000) : 0;
+    return { known: true, alive: true, cmd, created };
+  } catch (error: any) {
+    if (error?.code === "ENOENT" || error?.code === "ESRCH") return { known: true, alive: false, cmd: "", created: 0 };
+    return { known: false, alive: false, cmd: "", created: 0 };
+  }
+}
+
 /** 取一个 pid 的命令行和创建时间。known=false 表示没查成。 */
 function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string; created: number } {
   if (!pid || pid <= 0) return { known: true, alive: false, cmd: "", created: 0 };
+  if (process.platform !== "win32") return procInfoPosix(pid);
   for (const sh of ["pwsh", "powershell"]) {
     const ps =
       '$e = [datetime]::new(1970,1,1,0,0,0,[System.DateTimeKind]::Utc); $p = Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '"; ' +

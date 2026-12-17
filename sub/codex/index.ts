@@ -29,7 +29,7 @@
 import type { Context } from "whalelife";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdir, readFile, writeFile, readdir, rm, stat } from "node:fs/promises";
-import { createWriteStream, existsSync, readdirSync } from "node:fs";
+import { createWriteStream, existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -244,9 +244,37 @@ type Run = {
 };
 
 const alive = new Map<string, { proc: any; meta: Run }>();
+/** PATH 里找可执行文件（非 Windows 上找 codex 用）。 */
+function onPath(cmd: string): string | null {
+  for (const dir of (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":")) {
+    if (!dir) continue;
+    const p = join(dir, cmd);
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+/** 非 Windows（Linux）：从 /proc 读进程身份（命令行 + 创建时间）。没有 Win32_Process 可用。 */
+function procInfoPosix(pid: number): { known: boolean; alive: boolean; cmd: string; created: number } {
+  try {
+    const cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // stat 第 22 字段是 starttime（时钟滴答）。先跳过带括号的 comm 再数。
+    const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const ticks = Number(after[19]);
+    const btime = Number(/(?:^|\n)btime (\d+)/.exec(readFileSync("/proc/stat", "utf8"))?.[1] ?? 0);
+    const created = btime && Number.isFinite(ticks) && ticks > 0 ? Math.round((btime + ticks / 100) * 1000) : 0;
+    return { known: true, alive: true, cmd, created };
+  } catch (error: any) {
+    if (error?.code === "ENOENT" || error?.code === "ESRCH") return { known: true, alive: false, cmd: "", created: 0 };
+    return { known: false, alive: false, cmd: "", created: 0 };
+  }
+}
+
 /** 取一个 pid 的进程身份（命令行、创建时间）。known=false 表示没查成。 */
 function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string; created: number } {
   if (!pid || pid <= 0) return { known: true, alive: false, cmd: "", created: 0 };
+  if (process.platform !== "win32") return procInfoPosix(pid);
   for (const sh of ["pwsh", "powershell"]) {
     const ps =
       '$e = [datetime]::new(1970,1,1,0,0,0,[System.DateTimeKind]::Utc); $p = Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '"; ' +
@@ -270,6 +298,11 @@ function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string; c
   return { known: false, alive: false, cmd: "", created: 0 };
 }
 
+/** 手动结束进程的命令，按平台给。 */
+function manualStop(pid: number): string {
+  return process.platform === "win32" ? `taskkill /PID ${pid} /T /F` : `kill -TERM -${pid}`;
+}
+
 function nowId(): string {
   const d = new Date();
   const p = (n: number) => String(n).padStart(2, "0");
@@ -279,6 +312,12 @@ function nowId(): string {
 /** 从 Get-AppxPackage 拿安装位置。版本号会变，不能写死。 */
 function findExe(cfg: Config): { path: string; from: string } | null {
   if (cfg.codex_exe && existsSync(cfg.codex_exe)) return { path: cfg.codex_exe, from: "config" };
+  if (process.platform !== "win32") {
+    // 非 Windows 没有 Get-AppxPackage：找 PATH 里的 codex；找不到就在设置页手填 codex_exe。
+    const p = onPath("codex");
+    if (p) return { path: p, from: "path" };
+    return null;
+  }
   const ps = spawnSync(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-Command", "(Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation"],
@@ -816,7 +855,7 @@ export async function apply(ctx: Context) {
           run_id: id,
           pid: meta.pid,
           needs_manual: true,
-          error: `没发停止信号：插件重载过，认不出 pid ${meta.pid} 还是不是那次运行的进程（${hint}）。若确定要结束它，请手动执行 taskkill /PID ${meta.pid} /T /F`,
+          error: `没发停止信号：插件重载过，认不出 pid ${meta.pid} 还是不是那次运行的进程（${hint}）。若确定要结束它，请手动执行 ${manualStop(meta.pid)}`,
         });
       }
       if (!rec.proc || rec.proc.exitCode !== null || rec.proc.signalCode !== null) {
@@ -824,10 +863,19 @@ export async function apply(ctx: Context) {
       }
       try {
         const pid = rec.proc?.pid ?? rec.meta.pid;
-        const r = pid
-          ? spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { encoding: "utf8", windowsHide: true })
-          : null;
-        if (!r || r.status !== 0) rec.proc.kill("SIGTERM");
+        if (process.platform === "win32") {
+          const r = pid
+            ? spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { encoding: "utf8", windowsHide: true })
+            : null;
+          if (!r || r.status !== 0) rec.proc.kill("SIGTERM");
+        } else if (pid) {
+          // 非 Windows：detached:true 起的进程自成一组，按进程组发信号把整棵树收掉。
+          try {
+            process.kill(-pid, "SIGTERM");
+          } catch {
+            rec.proc.kill("SIGTERM");
+          }
+        } else rec.proc.kill("SIGTERM");
       } catch {
         /* 已经退了 */
       }

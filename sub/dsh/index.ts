@@ -279,7 +279,7 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
 <section class="pg" id="pg-setup" hidden>
   <fieldset><legend>DSH</legend>
     <label for="dsexe">DeepSeek Harness.exe 路径</label>
-    <input id="dsexe" type="text" value="${esc(cfg.dsh_exe)}" placeholder="D:\\DSH\\DeepSeek Harness.exe">
+    <input id="dsexe" type="text" value="${esc(cfg.dsh_exe)}" placeholder="${process.platform === "win32" ? "D:\\DSH\\DeepSeek Harness.exe" : "填 DeepSeek Harness 的路径"}">
     <label for="dscli">cli.js 路径（留空自动推）</label>
     <input id="dscli" type="text" value="${esc(cfg.cli_js)}" placeholder="留空 = <exe 目录>\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js">
     <label for="dscwd">默认工作目录（留空用 data/work）</label>

@@ -1,6 +1,6 @@
 id: workbuddy
 name: 无头 WorkBuddy
 description: 管理 WorkBuddy 登录服务，检查 CLI 并试用。
-version: 0.4.3
+version: 0.4.4
 apiVersion: "1.0.0"
 depends: [web, tools]

@@ -1,6 +1,6 @@
 id: antigravity
 name: 无头 Antigravity
 description: 查看 Antigravity 后端状态并派发任务。
-version: 0.4.3
+version: 0.4.4
 apiVersion: "1.0.0"
 depends: [web, tools]

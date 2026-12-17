@@ -42,7 +42,7 @@ export type DshConfig = {
 };
 
 export const DSH_DEFAULTS: DshConfig = {
-  dsh_exe: "D:\\DSH\\DeepSeek Harness.exe",
+  dsh_exe: process.platform === "win32" ? "D:\\DSH\\DeepSeek Harness.exe" : "",
   cli_js: "",
   default_cwd: "",
   permission_mode: "workspace-write",
@@ -169,6 +169,8 @@ export function dshRun(
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      // 非 Windows 给子进程单独开一组，超时时能按组把 Electron 下面的孩子一起收。
+      detached: process.platform !== "win32",
     });
     let stdout = "";
     let stderr = "";
@@ -186,6 +188,12 @@ export function dshRun(
         if (process.platform === "win32" && child.pid) {
           const r = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
           if (r.status !== 0) child.kill();
+        } else if (child.pid) {
+          try {
+            process.kill(-child.pid, "SIGTERM");
+          } catch {
+            child.kill();
+          }
         } else child.kill();
       } catch { try { child.kill(); } catch { /* 已退出 */ } }
     }, timeout * 1000);
