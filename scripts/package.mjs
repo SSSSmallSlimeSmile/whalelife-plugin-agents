@@ -1,5 +1,5 @@
 /*
- * 打包 agents 的 .wlpkg.gz（父插件 + sub/ 下五个子插件）。
+ * 打包 agents 的 .wlpkg.gz（父插件 + sub/ 下六个子插件）。
  *
  * 格式与宿主 tools/build-community-package.mjs 一致：
  *   gzip( headerJSON + "\n" + 按 header.files 顺序拼接的文件内容 )
@@ -63,7 +63,7 @@ if (!statSync(join(source, 'index.ts'), { throwIfNoEntry: false })) throw Error(
 
 const paths = walk(source).sort();
 if (!paths.includes('plugin.yaml') || !paths.includes('index.ts')) throw Error('缺少清单或入口');
-for (const name of ['codex', 'dsh', 'marvis', 'antigravity', 'workbuddy']) {
+for (const name of ['codex', 'dsh', 'marvis', 'antigravity', 'workbuddy', 'opencode']) {
   if (!paths.includes('sub/' + name + '/plugin.yaml') || !paths.includes('sub/' + name + '/index.ts')) throw Error('缺少子插件：' + name);
 }
 if (paths.some(p => p.includes('/data/') || /\.bak-/.test(p))) throw Error('排除清单漏了：' + paths.find(p => p.includes('/data/') || /\.bak-/.test(p)));

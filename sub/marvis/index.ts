@@ -286,13 +286,14 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
 <section class="pg" id="pg-setup" hidden>
   <fieldset><legend>Marvis</legend>
     <label for="mvinstdir">安装目录</label>
-    <input id="mvinstdir" type="text" value="${esc(cfg.install_dir)}" placeholder="D:\\Marvis\\Application">
-    <p class="hint">下面按版本号分子目录，自动取最新那个；它升级换了版本号也能跟上。</p>
+    <input id="mvinstdir" type="text" value="${esc(cfg.install_dir)}" placeholder="留空自动查找（Windows 如 D:\\Marvis\\Application；Linux/macOS 查常见目录）">
+    <p class="hint">下面按版本号分子目录，自动取最新那个；它升级换了版本号也能跟上。留空会按当前平台（Windows / Linux / macOS）的常见目录探测。</p>
     <div class="row">
+      <div><label for="mvhost">网关主机（默认 127.0.0.1）</label><input id="mvhost" type="text" value="${esc(cfg.host)}" placeholder="127.0.0.1；局域网/端口转发填网关所在 IP"></div>
       <div><label for="mvport">网关端口</label><input id="mvport" type="number" min="0" max="65535" value="${cfg.port}"></div>
       <div><label for="mvtimeout">最多等（秒）</label><input id="mvtimeout" type="number" min="5" max="300" value="${cfg.timeout_seconds}"></div>
     </div>
-    <p class="hint">端口填 0 就按日志里报的来。</p>
+    <p class="hint">端口填 0 就按日志里报的来。局域网远程使用时手填 token、网关主机和端口即可，不要求本机有 Marvis 安装目录/日志；需要把 Marvis 本地网关端口暴露到局域网（或做端口转发）。</p>
     <label for="mvtoken">token（一般不用填）</label>
     <input id="mvtoken" type="text" value="${esc(cfg.token)}" placeholder="留空自动从日志里捞，它每次启动都会换">
     <label for="mvconv">固定对话 id</label>
@@ -325,7 +326,7 @@ document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
   document.querySelectorAll(".pg").forEach(s=>s.hidden=(s.id!=="pg-"+b.dataset.pg));
 });
 $("save").onclick=async()=>{
-  const body={install_dir:$("mvinstdir").value,port:Number($("mvport").value),timeout_seconds:Number($("mvtimeout").value),token:$("mvtoken").value,conversation_id:$("mvconv").value};
+  const body={install_dir:$("mvinstdir").value,host:$("mvhost").value,port:Number($("mvport").value),timeout_seconds:Number($("mvtimeout").value),token:$("mvtoken").value,conversation_id:$("mvconv").value};
   $("save").disabled=true;
   try{
     const r=await fetch("/plugins/agents/marvis/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});

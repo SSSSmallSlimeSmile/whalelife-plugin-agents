@@ -12,12 +12,13 @@
  * 把这两样抓给页面，点链接进浏览器走登录，凭据落到 ~/.codebuddy，
  * 之后 -p 就能直接派活。宿主不用碰终端。
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, openSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import net from "node:net";
 import type { WorkBuddyConfig } from "./workbuddy.ts";
 import { findToolchain } from "./workbuddy.ts";
+import { IS_WINDOWS, procInfo } from "../../shared/platform.ts";
 
 export type ServeInfo = {
   ok: boolean;
@@ -45,32 +46,6 @@ export function portUp(port: number, host = "127.0.0.1", timeoutMs = 800): Promi
     sock.once("timeout", () => done(false));
     sock.once("error", () => done(false));
   });
-}
-
-/** 取一个 pid 的命令行和创建时间。known=false 表示没查成。 */
-function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string; created: number } {
-  if (!pid || pid <= 0) return { known: true, alive: false, cmd: "", created: 0 };
-  for (const sh of ["pwsh", "powershell"]) {
-    const ps =
-      '$e = [datetime]::new(1970,1,1,0,0,0,[System.DateTimeKind]::Utc); $p = Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '"; ' +
-      'if ($p) { $o = [ordered]@{ cmd = [string]$p.CommandLine; created = [int64](($p.CreationDate.ToUniversalTime() - $e).TotalMilliseconds) }; $o | ConvertTo-Json -Compress }';
-    let r: any;
-    try {
-      r = spawnSync(sh, ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, timeout: 10000 });
-    } catch {
-      continue;
-    }
-    if (!r || r.error || r.status !== 0) continue;
-    const text = String(r.stdout ?? "").trim();
-    if (!text) return { known: true, alive: false, cmd: "", created: 0 };
-    try {
-      const j = JSON.parse(text.split(/\r?\n/).pop() ?? text);
-      return { known: true, alive: true, cmd: String(j.cmd ?? ""), created: Number(j.created) || 0 };
-    } catch {
-      continue;
-    }
-  }
-  return { known: false, alive: false, cmd: "", created: 0 };
 }
 
 /** wb-serve.pid 记 { pid, created }：created 是「起它之后系统报告的进程创建时间」（毫秒）。
@@ -126,7 +101,7 @@ export async function workbuddyServeStart(
   }
 
   const t = findToolchain(cfg);
-  if (!t.node || !t.cli) return { ok: false, running: false, port, url: "", password: "", pid: 0, log: logPath, error: !t.node ? "没找到 node.exe" : "没找到 CLI 入口" };
+  if (!t.node || !t.cli) return { ok: false, running: false, port, url: "", password: "", pid: 0, log: logPath, error: !t.node ? "没找到 node 可执行文件" : "没找到 CLI 入口" };
 
   try {
     rmSync(logPath, { force: true });
@@ -139,7 +114,7 @@ export async function workbuddyServeStart(
     [t.cli, "--serve", "--host", "127.0.0.1", "--port", String(port)],
     {
       detached: true,
-      windowsHide: true,
+      windowsHide: IS_WINDOWS,
       stdio: ["ignore", fd, fd],
       env: { ...process.env, CODEBUDDY_FORCE_LITE_WB_BUNDLE: "1", NO_COLOR: "1" },
     },
@@ -215,7 +190,11 @@ export async function workbuddyServeStop(dataDir: string, port = 8765): Promise<
     };
   }
   try {
-    process.kill(pid);
+    if (IS_WINDOWS) process.kill(pid);
+    else {
+      // POSIX：优先发信号给整个独立进程组（detached 起的子进程 pgid == pid），避免留下孤儿
+      try { process.kill(-pid, "SIGTERM"); } catch { process.kill(pid, "SIGTERM"); }
+    }
   } catch {
     rmSync(pidPath, { force: true });
     return { ok: false, note: "进程 " + pid + " 已经不在了，记录清掉" };

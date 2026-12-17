@@ -15,6 +15,7 @@ WhaleLife 的 `agents/workbuddy` 子插件调 WorkBuddy。网关（`--serve`）�
 - 网关在跑且有网关密码（`~/.codebuddy/settings.json` 的 `gateway.password`） → ACP：`connect` → `initialize` → `session/new`（带 `session_id` 就 `session/load`） → `session/prompt` → `DELETE` 关连接；回执带 `session_id` / `resumed` / `stop_reason`
 - 网关没起（或 ACP 半路失败） → 退回 `-p`，那一句没有 `session_id`
 - 页面「会话」区可以列会话（`GET /api/v1/sessions?cwd=*`），选一条填进「续聊会话 id」就接着聊
+- **局域网 ACP**：在设置里填 `acp_url`（如 `http://192.168.1.11:8765`）和 `gateway_password`，就能从 WL 容器/其他机器走 ACP 派活、续聊、列会话，不要求本机装 node/CLI。需要在运行 WorkBuddy 的机器上把网关开到局域网：`codebuddy --serve --host 0.0.0.0 --port 8765`（或对应版本的 serve 命令），密码取 `~/.codebuddy/settings.json` 的 `gateway.password`；显式填了 `acp_url` 但网关不通时不会退回本机 `-p`。
 
 ## 实测到的（2026-12-15 ~ 16，CLI 2.185.0 / 5.13.1）
 

@@ -2,15 +2,28 @@
 
 在「插件管理 → 无头代理」选择子插件。父插件只负责分组。各子插件独立启停，设置保存到各自的 `sub/<名称>/data/config.json`。
 
+本仓库支持 **Windows / Linux / macOS**：进程查找、进程树结束、日志/配置/安装目录探测都按平台分别处理（共享代码在 `shared/platform.ts`）。Windows 上的桌面应用默认路径继续可用；Linux / macOS 会自动查 PATH 与常见目录，也可以在设置页手填路径。
+
+**局域网 / Docker 部署**：适合部署在内网 Docker（如 NAS 上的 WhaleLife 容器）的通道有：
+
+| 子插件 | 局域网方式 |
+| --- | --- |
+| `opencode` | 主通道直接走 **HTTP API**：`server_url` + `password`（Basic 用户 `opencode`）连 OpenCode Desktop / `opencode serve`；本机 Linux/Windows/macOS 自动读 `service.json`，也支持 `OPENCODE_SERVER_URL` / `OPENCODE_SERVER_PASSWORD` |
+| `workbuddy` | ACP 网关 HTTP：设置 `acp_url`（如 `http://<主机>:8765`）+ `gateway_password`，远程可派活/续聊/列会话 |
+| `marvis` | 网关 WebSocket：设置 `host` + `port` + 手填 `token`，不要求本机安装目录/日志 |
+
+`codex` / `dsh` / `antigravity` 依赖本机 CLI/桌面程序或私有本地接口（sqlite、protobuf、需要本机可执行文件），目前没有可靠的纯局域网方案，保持本机使用。
+
 | 目录 | 页面 | 工具 | 其他数据 |
 |---|---|---|---|
 | `sub/codex` | `/plugins/agents/codex/` | 见下方 Codex 工具表 | `data/runs/` 和 `data/work/` |
 | `sub/dsh` | `/plugins/agents/dsh/` | `dsh_status`、`dsh_run` | `data/runs/` 和 `data/work/` |
+| `sub/opencode` | `/plugins/agents/opencode/` | `opencode_status`、`opencode_run` | `data/runs/` 和 `data/work/` |
 | `sub/marvis` | `/plugins/agents/marvis/` | `marvis_status`、`marvis_run` | `data/live/` 临时登记 |
 | `sub/antigravity` | `/plugins/agents/antigravity/` | `antigravity_status`、`antigravity_run` | `data/live/` 临时登记 |
 | `sub/workbuddy` | `/plugins/agents/workbuddy/` | `workbuddy_status`、`workbuddy_run` | `data/runs/` 和 `data/live/` |
 
-五个子插件页都是「运行 / 设置 / 接入说明」三页签（接入说明会把各自的 README 渲染成文档，并带一键复制原文）：运行页有状态、试一句、最近几次、续聊；设置页保存到各自的 `data/config.json`；接入说明里的 README 是整段贴给对应 agent 对齐用的。Marvis 查询状态和 WorkBuddy 操作向各自页面地址发送 POST 请求，保留末尾的斜杠。
+六个子插件页都是「运行 / 设置 / 接入说明」三页签（接入说明会把各自的 README 渲染成文档，并带一键复制原文）：运行页有状态、试一句、最近几次、续聊；设置页保存到各自的 `data/config.json`；接入说明里的 README 是整段贴给对应 agent 对齐用的。Marvis 查询状态和 WorkBuddy 操作向各自页面地址发送 POST 请求，保留末尾的斜杠。
 
 ## 自己接一个无头（欢迎自己动手）
 
@@ -71,9 +84,19 @@ DeepSeek Harness 的 headless CLI（`D:\DSH\DeepSeek Harness.exe` + `--expose-in
 
 三点要知道：只在本机装好 DSH 才有用（没装就在设置里改 exe 路径）；凭据失效时回的是 `ACCOUNT_SIGN_IN_REQUIRED` / `ACCOUNT_TOKEN_INVALID`，去桌面版重新登录；每次调用都会在 `~/.dsh/sessions` 留文件，不会自动清。
 
+## OpenCode Desktop / OpenCode HTTP
+
+通过 OpenCode 本地 HTTP API 调 OpenCode Desktop 或 `opencode serve`，同步等回答；本机和局域网（含 WL Docker 容器）都能用。
+
+- 本机自动发现：读 `~/.config/opencode/service.json` 或 `~/.local/state/opencode/service.json`（XDG 路径同样支持）；取地址与 `password`，Basic 用户名固定 `opencode`。
+- 局域网：设置里填 `server_url`（如 `http://192.168.1.11:28894`）和 `password`；也支持环境变量 `OPENCODE_SERVER_URL` / `OPENCODE_SERVER_PASSWORD`。
+- 流程：`POST /api/session` → `POST /api/session/{id}/prompt` → `POST /api/experimental/session/{id}/wait` → `GET /api/session/{id}/message`；超时调 `interrupt`；续聊传 `session_id`。
+- CLI 回退：只有在**未配置 `server_url`** 且本机 HTTP 不可用时，才回退旧的 `opencode run --format json`；显式配置 `server_url` 不会改跑本机命令。
+- 工具：`opencode_status`（safe）、`opencode_run`（ask，支持 `session_id` / `cwd` / `model` / `agent` / `timeout_seconds`）。
+
 ## 页面
 
-父插件页 `/plugins/agents/` 是总览：每个子插件一张卡（色块、版本、状态徽章、说明、工具名、最近一次）。五个子插件页都是「运行 / 设置 / 接入说明」三页签：运行页有状态、试一句、最近几次（可续聊），设置页保存到各自的 `data/config.json`，接入说明渲染各自 README 并带「复制全文」。最近几次记在各自的 `data/runs/`（codex 是每次一个目录，其余是 `<id>.json`）。
+父插件页 `/plugins/agents/` 是总览：每个子插件一张卡（色块、版本、状态徽章、说明、工具名、最近一次）。六个子插件页都是「运行 / 设置 / 接入说明」三页签：运行页有状态、试一句、最近几次（可续聊），设置页保存到各自的 `data/config.json`，接入说明渲染各自 README 并带「复制全文」。最近几次记在各自的 `data/runs/`（codex 是每次一个目录，其余是 `<id>.json`）。
 
 ## 会话在哪，以及为什么界面里看不到
 
@@ -125,6 +148,7 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 
 ## 版本
 
+- 0.5.x — 新增 `sub/opencode`（OpenCode HTTP API，本机自动发现 / 局域网 `server_url` + 密码，CLI 回退）；WorkBuddy ACP / Marvis 网关支持局域网配置；Windows / Linux / macOS 跨平台支持
 - 0.4.x — 拆成父子插件：父页总览、各子插件「运行 / 设置」两页签与最近几次、新增 `sub/dsh`
 - 0.3.x — 并向 `marvis_run`（同步等答案）与 WorkBuddy 登录页，同一层壳换后端
 - 0.2.x — 本地库、代理注入、gh007 修正

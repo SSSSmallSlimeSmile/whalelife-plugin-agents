@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SUB = join(HERE, "sub");
 /** 排在前面的先显示；不在表里的按名字排在后面。 */
-const ORDER = ["codex", "dsh", "marvis", "antigravity", "workbuddy"];
+const ORDER = ["codex", "dsh", "opencode", "marvis", "antigravity", "workbuddy"];
 /** 卡片上的色块字与工具名（工具名只是展示用，真实注册在各自子插件里）。 */
 const META: Record<string, { icon: string; color: string; tools: string }> = {
   codex: { icon: "C", color: "#6158d9", tools: "codex_status · codex_run · codex_tail · codex_read · codex_stop" },
@@ -25,6 +25,7 @@ const META: Record<string, { icon: string; color: string; tools: string }> = {
   marvis: { icon: "M", color: "#e08a1e", tools: "marvis_status · marvis_run" },
   antigravity: { icon: "A", color: "#c0562d", tools: "antigravity_status · antigravity_run" },
   workbuddy: { icon: "W", color: "#2d9d78", tools: "workbuddy_status · workbuddy_run" },
+  opencode: { icon: "O", color: "#2f3437", tools: "opencode_status · opencode_run" },
 };
 
 type Kid = {
@@ -196,7 +197,7 @@ export async function apply(ctx: Context) {
   <div class="kids">${kids.length ? kids.map(card).join("") : '<p class="hint">sub/ 下没有子插件。</p>'}</div>
 </fieldset>
 <fieldset><legend>怎么用</legend>
-  <p class="howto">派活直接调工具：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code>、<code>marvis_run</code>、<code>antigravity_run</code>、<code>workbuddy_run</code>（同步等结果）。每条工具的名字和参数在各自的设置页和 README 里。</p>
+  <p class="howto">派活直接调工具：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code>、<code>opencode_run</code>、<code>marvis_run</code>、<code>antigravity_run</code>、<code>workbuddy_run</code>（同步等结果）。每条工具的名字和参数在各自的设置页和 README 里。</p>
   <p class="howto">要新接一个无头：照 <code>sub/codex</code> 的形状在 <code>sub/</code> 下建一个子插件（<code>plugin.yaml</code> + <code>index.ts</code> + <code>README.md</code>），再把它加到本插件 <code>plugin.yaml</code> 的 <code>sub:</code> 列表里。总览页会自动多出它那一张卡。每个子插件的「接入说明」页签里有整段对齐说明。</p>
 </fieldset>
 </div>

@@ -13,6 +13,7 @@
 - 设置里有「固定对话 id」：填了就带 `conversation_id`，留空用最近一条。
   旁边「列出会话」按钮从 `agent.action → conversations.list` 拉列表，选一条填进 id。
 - 会列出会话的连接：`agent.action`，`{ "action": "conversations.list", "limit": 30 }`。
+- **局域网 / 远程**：设置里可改 `host`（默认 `127.0.0.1`）和 `port`，并手填 `token`；此时不要求本机有 Marvis 安装目录或日志（需要自行把 Marvis 的本地 WebSocket 网关端口通过端口转发/隧道暴露到局域网）。
 
 ## 我们实测到的（1.60.3800.92）
 

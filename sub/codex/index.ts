@@ -33,6 +33,7 @@ import { createWriteStream, existsSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { IS_MAC, IS_WINDOWS, executableFile, findExecutable, killTree, manualKillHint, procInfo } from "../../shared/platform.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
@@ -167,7 +168,7 @@ const DEFAULTS: Config = {
   model: "",
   reasoning_effort: "",
   gateway_token: "",
-  gateway_skill_dir: "C:\\Users\\SmallSlimeSmile\\.agents\\skills\\whalelife-readonly",
+  gateway_skill_dir: join(homedir(), ".agents", "skills", "whalelife-readonly"),
   gateway_upstream_port: 9270,
   proxy: "",
 };
@@ -244,31 +245,6 @@ type Run = {
 };
 
 const alive = new Map<string, { proc: any; meta: Run }>();
-/** 取一个 pid 的进程身份（命令行、创建时间）。known=false 表示没查成。 */
-function procInfo(pid: number): { known: boolean; alive: boolean; cmd: string; created: number } {
-  if (!pid || pid <= 0) return { known: true, alive: false, cmd: "", created: 0 };
-  for (const sh of ["pwsh", "powershell"]) {
-    const ps =
-      '$e = [datetime]::new(1970,1,1,0,0,0,[System.DateTimeKind]::Utc); $p = Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '"; ' +
-      'if ($p) { $o = [ordered]@{ cmd = [string]$p.CommandLine; created = [int64](($p.CreationDate.ToUniversalTime() - $e).TotalMilliseconds) }; $o | ConvertTo-Json -Compress }';
-    let r: any;
-    try {
-      r = spawnSync(sh, ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, timeout: 10000 });
-    } catch {
-      continue;
-    }
-    if (!r || r.error || r.status !== 0) continue;
-    const text = String(r.stdout ?? "").trim();
-    if (!text) return { known: true, alive: false, cmd: "", created: 0 };
-    try {
-      const j = JSON.parse(text.split(/\r?\n/).pop() ?? text);
-      return { known: true, alive: true, cmd: String(j.cmd ?? ""), created: Number(j.created) || 0 };
-    } catch {
-      continue;
-    }
-  }
-  return { known: false, alive: false, cmd: "", created: 0 };
-}
 
 function nowId(): string {
   const d = new Date();
@@ -276,18 +252,40 @@ function nowId(): string {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-/** 从 Get-AppxPackage 拿安装位置。版本号会变，不能写死。 */
+/** 查找 codex 可执行文件：Windows 支持 AppX 包（版本号会变），全平台看 PATH / 常见安装位置。 */
 function findExe(cfg: Config): { path: string; from: string } | null {
   if (cfg.codex_exe && existsSync(cfg.codex_exe)) return { path: cfg.codex_exe, from: "config" };
-  const ps = spawnSync(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", "(Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation"],
-    { encoding: "utf8", timeout: 20000, windowsHide: true },
-  );
-  const loc = String(ps.stdout ?? "").trim().split(/\r?\n/).pop()?.trim() ?? "";
-  if (loc) {
-    const exe = join(loc, "app", "resources", "codex.exe");
-    if (existsSync(exe)) return { path: exe, from: "appx" };
+  if (IS_WINDOWS) {
+    try {
+      const ps = spawnSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", "(Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation"],
+        { encoding: "utf8", timeout: 20000, windowsHide: true },
+      );
+      const loc = String(ps.stdout ?? "").trim().split(/\r?\n/).pop()?.trim() ?? "";
+      if (loc) {
+        const exe = join(loc, "app", "resources", "codex.exe");
+        if (existsSync(exe)) return { path: exe, from: "appx" };
+      }
+    } catch {
+      /* 没有 PowerShell/AppX 时继续找 PATH */
+    }
+  }
+  const onPath = findExecutable(["codex"]);
+  if (onPath) return { path: onPath, from: "path" };
+  const localAppData = process.env.LOCALAPPDATA || "";
+  const candidates = [
+    join(homedir(), ".local", "bin", IS_WINDOWS ? "codex.exe" : "codex"),
+    join(homedir(), ".npm-global", "bin", IS_WINDOWS ? "codex.cmd" : "codex"),
+    IS_WINDOWS && localAppData ? join(localAppData, "Programs", "OpenAI", "Codex", "codex.exe") : "",
+    IS_MAC ? "/opt/homebrew/bin/codex" : "",
+    "/usr/local/bin/codex",
+    "/usr/bin/codex",
+    IS_MAC ? join(homedir(), "Applications", "Codex.app", "Contents", "MacOS", "codex") : "",
+    IS_MAC ? "/Applications/Codex.app/Contents/MacOS/codex" : "",
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && (IS_WINDOWS || executableFile(candidate))) return { path: candidate, from: "common" };
   }
   return null;
 }
@@ -391,7 +389,7 @@ export async function apply(ctx: Context) {
   }): Promise<{ ok: boolean; error?: string; run?: Run }> => {
     await reload();
     const found = findExe(cfg);
-    if (!found) return { ok: false, error: "没找到 codex.exe：装没装 Codex？也可以在设置里手填路径" };
+    if (!found) return { ok: false, error: "没找到 codex 可执行文件：装没装 Codex/Codex CLI？也可以在设置里手填路径" };
 
     const id = nowId();
     const dir = join(RUNS, id);
@@ -816,7 +814,7 @@ export async function apply(ctx: Context) {
           run_id: id,
           pid: meta.pid,
           needs_manual: true,
-          error: `没发停止信号：插件重载过，认不出 pid ${meta.pid} 还是不是那次运行的进程（${hint}）。若确定要结束它，请手动执行 taskkill /PID ${meta.pid} /T /F`,
+          error: `没发停止信号：插件重载过，认不出 pid ${meta.pid} 还是不是那次运行的进程（${hint}）。若确定要结束它，请手动执行 ${manualKillHint(meta.pid)}`,
         });
       }
       if (!rec.proc || rec.proc.exitCode !== null || rec.proc.signalCode !== null) {
@@ -824,10 +822,8 @@ export async function apply(ctx: Context) {
       }
       try {
         const pid = rec.proc?.pid ?? rec.meta.pid;
-        const r = pid
-          ? spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { encoding: "utf8", windowsHide: true })
-          : null;
-        if (!r || r.status !== 0) rec.proc.kill("SIGTERM");
+        const killed = pid ? killTree(pid, { force: true }) : false;
+        if (!killed) rec.proc.kill("SIGTERM");
       } catch {
         /* 已经退了 */
       }
@@ -902,7 +898,7 @@ export async function apply(ctx: Context) {
     try {
       await reload();
       const found = findExe(cfg);
-      if (!found) return reply(400, { ok: false, error: "没找到 codex.exe" });
+      if (!found) return reply(400, { ok: false, error: "没找到 codex 可执行文件" });
       const r = await listCodexThreads(found.path, 30);
       if (r.ok && Array.isArray(r.items)) {
         const runs = await Promise.all((await listRuns()).slice(0, 60).map((x) => describe(x)));
@@ -1036,9 +1032,9 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
 </section>
 <section class="pg" id="pg-setup" hidden>
   <fieldset><legend>可执行文件</legend>
-    <label for="exe">codex.exe 路径</label>
-    <input id="exe" type="text" value="${esc(cfg.codex_exe)}" placeholder="留空自动从 Get-AppxPackage 找">
-    <p class="hint">留空就每次按已安装的包去取，Codex 升级换了版本号也能跟上。</p>
+    <label for="exe">codex 可执行文件路径</label>
+    <input id="exe" type="text" value="${esc(cfg.codex_exe)}" placeholder="留空自动查找（Windows: AppX / PATH；Linux/macOS: PATH 或常见目录）">
+    <p class="hint">Windows 上留空会先按已安装的 AppX 包查找（升级换版本号也能跟上），找不到再查 PATH/常见目录；Linux/macOS 查 PATH 和常见目录，也可以直接手填。</p>
   </fieldset>
   <fieldset><legend>默认值</legend>
     <div class="row">
