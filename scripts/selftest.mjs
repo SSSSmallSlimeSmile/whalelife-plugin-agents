@@ -8,7 +8,7 @@
  * 用法：node scripts/selftest.mjs
  */
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,18 +61,26 @@ const tsFiles = [];
     else if (e.isFile() && e.name.endsWith('.ts')) tsFiles.push(full);
   }
 })(root);
-let checked = 0;
-let skipped = 0;
-for (const f of tsFiles.sort()) {
-  const r = spawnSync(process.execPath, ['--check', f], { encoding: 'utf8' });
-  if (r.status === 0) { checked++; continue; }
-  const err = (r.stderr || r.stdout || '').trim().split('\n').slice(0, 3).join(' | ');
-  // 老 node 不认 .ts：整体跳过并注明，不误报语法错
-  if (/Unknown file extension|ERR_UNKNOWN_FILE_EXTENSION|strip/i.test(err)) { skipped++; continue; }
-  fail.push(`node --check ${relative(root, f)} 失败：${err}`);
+// 仓库自己没有 package.json，node --check 会把 .ts 当 CJS 解析；
+// 搭一个带 {"type":"module"} 的临时镜像，再逐个查。
+const mirror = mkdtempSync(join(tmpdir(), 'agents-tscheck-'));
+try {
+  writeFileSync(join(mirror, 'package.json'), '{"type":"module"}');
+  let checked = 0;
+  for (const f of tsFiles.sort()) {
+    const rel = relative(root, f);
+    const dst = join(mirror, rel);
+    mkdirSync(dirname(dst), { recursive: true });
+    cpSync(f, dst);
+    const r = spawnSync(process.execPath, ['--check', dst], { encoding: 'utf8' });
+    if (r.status === 0) { checked++; continue; }
+    const err = (r.stderr || r.stdout || '').trim().split('\n').slice(0, 3).join(' | ').replaceAll(mirror, '.');
+    fail.push('node --check ' + rel + ' 失败：' + err);
+  }
+  line('检查 ' + checked + ' 个 .ts');
+} finally {
+  rmSync(mirror, { recursive: true, force: true });
 }
-line(`检查 ${checked} 个 .ts` + (skipped ? ` · ${skipped} 个跳过（这个 node 不认 .ts）` : ''));
-if (skipped && !checked) fail.push('node --check 一个都没查成（node 版本太低，不认 .ts）');
 
 // ---- 3. 打包 ----
 console.log('[3] 打包');
