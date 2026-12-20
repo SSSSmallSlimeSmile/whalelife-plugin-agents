@@ -17,6 +17,7 @@ import crypto from "node:crypto";
 import { promises as fsp, existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { IS_MAC, IS_WINDOWS } from "../../shared/platform.ts";
 
 export type MarvisConfig = {
   /** 安装根，下面按版本号分子目录。留空用 D:\\Marvis\\Application。 */
@@ -31,15 +32,43 @@ export type MarvisConfig = {
   conversation_id: string;
   /** 上次连通的版本号，用来发现它升级了。 */
   version_seen: string;
+  /** Marvis 网关主机，默认 127.0.0.1；局域网/端口转发可填其他主机。 */
+  host: string;
 };
 
+/** 各平台常见的 Marvis 安装目录（配置留空时按顺序探测）。 */
+function defaultInstallDirs(): string[] {
+  if (IS_WINDOWS) {
+    const local = process.env.LOCALAPPDATA || "";
+    return [
+      "D:\\Marvis\\Application",
+      local ? join(local, "Programs", "Marvis", "Application") : "",
+      join(homedir(), "AppData", "Local", "Programs", "Marvis", "Application"),
+    ].filter(Boolean);
+  }
+  if (IS_MAC) {
+    return [
+      "/Applications/Marvis.app/Contents/Resources",
+      join(homedir(), "Applications", "Marvis.app", "Contents", "Resources"),
+      join(homedir(), ".config", "Marvis"),
+    ];
+  }
+  return [
+    join(homedir(), ".config", "Marvis"),
+    join(homedir(), ".local", "share", "Marvis"),
+    "/opt/Marvis/Application",
+    "/opt/marvis",
+  ];
+}
+
 export const MARVIS_DEFAULTS: MarvisConfig = {
-  install_dir: "D:\\Marvis\\Application",
+  install_dir: IS_WINDOWS ? "D:\\Marvis\\Application" : "",
   port: 0,
   token: "",
   timeout_seconds: 90,
   conversation_id: "",
   version_seen: "",
+  host: "127.0.0.1",
 };
 
 export function normalizeMarvis(raw: any): MarvisConfig {
@@ -50,6 +79,7 @@ export function normalizeMarvis(raw: any): MarvisConfig {
     timeout_seconds: Number(raw?.timeout_seconds) > 0 ? Math.min(300, Math.floor(Number(raw.timeout_seconds))) : MARVIS_DEFAULTS.timeout_seconds,
     conversation_id: typeof raw?.conversation_id === "string" ? raw.conversation_id.trim() : "",
     version_seen: typeof raw?.version_seen === "string" ? raw.version_seen.trim() : "",
+    host: typeof raw?.host === "string" && raw.host.trim() ? raw.host.trim() : MARVIS_DEFAULTS.host,
   };
 }
 
@@ -63,23 +93,32 @@ const cmpVer = (a: string, b: string) => {
   return 0;
 };
 
-/** 找安装目录和版本。搬版本号是常态，不能写死。 */
+/** 找安装目录和版本。搬版本号是常态，不能写死；配置留空/默认枚举各平台常见目录。 */
 export function findInstall(dir: string): { root: string; version: string; appDir: string } | null {
-  let names: string[] = [];
-  try {
-    names = readdirSync(dir).filter((n) => /^\d+\.\d+/.test(n));
-  } catch {
-    return null;
-  }
-  names.sort(cmpVer);
-  for (let i = names.length - 1; i >= 0; i--) {
-    const appDir = join(dir, names[i]);
+  const bases = dir ? [dir] : defaultInstallDirs();
+  for (const base of bases) {
+    let names: string[] = [];
     try {
-      if (!statSync(appDir).isDirectory()) continue;
+      names = readdirSync(base).filter((n) => /^\d+\.\d+/.test(n));
     } catch {
       continue;
     }
-    return { root: dir, version: names[i], appDir };
+    names.sort(cmpVer);
+    for (let i = names.length - 1; i >= 0; i--) {
+      const appDir = join(base, names[i]);
+      try {
+        if (!statSync(appDir).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      return { root: base, version: names[i], appDir };
+    }
+    // 有些平台安装目录是扁平的（没有版本号子目录）
+    try {
+      if (statSync(base).isDirectory()) return { root: base, version: "", appDir: base };
+    } catch {
+      /* 继续下一个候选 */
+    }
   }
   return null;
 }
@@ -152,10 +191,22 @@ function logCandidates(appDir: string): string[] {
   for (const n of ["Marvis.log", "main.log", "MarvisHost.log", "MarvisAgent.log"]) push(join(appDir, n));
   pushDir(join(appDir, "win32-native", "logs"));
   pushDir(join(appDir, "Library", "Logs"), 2);
-  pushDir(join(homedir(), "AppData", "Roaming", "Marvis", "logs"));
-  pushDir(join(homedir(), "AppData", "Roaming", "Marvis", "logs", "Crashpad"), 0);
-  // 实测 1.60.3700.78 把日志写在 %LOCALAPPDATA%\Temp\Tencent\Marvis\logs
-  pushDir(join(homedir(), "AppData", "Local", "Temp", "Tencent", "Marvis", "logs"));
+  pushDir(join(appDir, "logs"));
+  if (IS_WINDOWS) {
+    const roaming = process.env.APPDATA || join(homedir(), "AppData", "Roaming");
+    const local = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+    pushDir(join(roaming, "Marvis", "logs"));
+    pushDir(join(roaming, "Marvis", "logs", "Crashpad"), 0);
+    // 实测 1.60.3700.78 把日志写在 %LOCALAPPDATA%\Temp\Tencent\Marvis\logs
+    pushDir(join(local, "Temp", "Tencent", "Marvis", "logs"));
+  } else if (IS_MAC) {
+    pushDir(join(homedir(), "Library", "Application Support", "Marvis", "logs"));
+    pushDir(join(homedir(), "Library", "Logs", "Marvis"));
+  } else {
+    pushDir(join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "Marvis", "logs"));
+    pushDir(join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "Marvis", "logs"));
+    pushDir("/var/log/marvis");
+  }
   return [...new Map(list.sort((a, b) => b.t - a.t).map((x) => [x.p, x])).values()].map((x) => x.p);
 }
 
@@ -386,15 +437,17 @@ export type MarvisReply = {
 
 /** 发一句话，等它说完。 */
 export async function marvisAsk(cfg: MarvisConfig, prompt: string): Promise<MarvisReply> {
-  const inst = findInstall(cfg.install_dir);
-  if (!inst) return { ok: false, error: `没找到 Marvis 安装目录：${cfg.install_dir}` };
+  const inst = cfg.token
+    ? findInstall(cfg.install_dir) ?? { root: "(手动/局域网 token)", version: "", appDir: "" }
+    : findInstall(cfg.install_dir);
+  if (!inst) return { ok: false, error: `没找到 Marvis 安装目录：${cfg.install_dir || "（未配置，请在设置里填安装目录；局域网可用手填 token + host + port）"}` };
 
   let token = cfg.token;
   let port = cfg.port || 10123;
   let tokenFrom = "配置里填的";
   if (!token) {
     const hit = await findToken(inst.appDir);
-    if (!hit) return { ok: false, error: `Marvis 没在跑吧——日志里找不到网关 token（找过 ${inst.appDir} 和 %APPDATA%\\Marvis\\logs）。先把 Marvis 打开。` };
+    if (!hit) return { ok: false, error: `Marvis 没在跑吧——日志里找不到网关 token（找过 ${inst.appDir} 和本机用户日志目录）。先把 Marvis 打开。` };
     token = hit.token;
     port = cfg.port || hit.port;
     tokenFrom = hit.from;
@@ -402,7 +455,7 @@ export async function marvisAsk(cfg: MarvisConfig, prompt: string): Promise<Marv
 
   let api: WsApi;
   try {
-    api = await wsConnect(port, token);
+    api = await wsConnect(port, token, cfg.host || "127.0.0.1");
   } catch (e: any) {
     return { ok: false, error: String(e?.message ?? e), version: inst.version, token_from: tokenFrom };
   }
@@ -470,9 +523,11 @@ export async function marvisAsk(cfg: MarvisConfig, prompt: string): Promise<Marv
 
 /** 看一眼现状：装在哪、跑着没有、token 拿不拿得到、额度多少。不起会话。 */
 export async function marvisStatus(cfg: MarvisConfig): Promise<any> {
-  const inst = findInstall(cfg.install_dir);
+  const inst = cfg.token
+    ? findInstall(cfg.install_dir) ?? { root: "(手动/局域网 token)", version: "", appDir: "" }
+    : findInstall(cfg.install_dir);
   if (!inst) {
-    return { ok: false, error: `没找到 Marvis 安装目录：${cfg.install_dir}`, install_dir: cfg.install_dir };
+    return { ok: false, error: `没找到 Marvis 安装目录：${cfg.install_dir || "（未配置，请在设置里填安装目录；局域网可用手填 token + host + port）"}`, install_dir: cfg.install_dir };
   }
   const hit = cfg.token ? { token: cfg.token, port: cfg.port || 10123, from: "配置里填的" } : await findToken(inst.appDir);
   const out: any = {
@@ -487,7 +542,7 @@ export async function marvisStatus(cfg: MarvisConfig): Promise<any> {
 
   let api: WsApi | null = null;
   try {
-    api = await wsConnect(hit.port, hit.token, "127.0.0.1", 4000);
+    api = await wsConnect(hit.port, hit.token, cfg.host || "127.0.0.1", 4000);
     out.connected = true;
     const w = await api.call("agent.action", { action: "token.wallet" }, { timeout: 8000 });
     out.wallet = w?.data?.data ?? w?.data ?? null;
@@ -505,8 +560,10 @@ export async function listConversations(
   cfg: MarvisConfig,
   limit = 30,
 ): Promise<{ ok: boolean; items?: any[]; total?: number; has_more?: boolean; error?: string }> {
-  const inst = findInstall(cfg.install_dir);
-  if (!inst) return { ok: false, error: `没找到 Marvis 安装目录：${cfg.install_dir}` };
+  const inst = cfg.token
+    ? findInstall(cfg.install_dir) ?? { root: "(手动/局域网 token)", version: "", appDir: "" }
+    : findInstall(cfg.install_dir);
+  if (!inst) return { ok: false, error: `没找到 Marvis 安装目录：${cfg.install_dir || "（未配置，请在设置里填安装目录；局域网可用手填 token + host + port）"}` };
   let token = cfg.token;
   let port = cfg.port || 10123;
   if (!token) {
@@ -517,7 +574,7 @@ export async function listConversations(
   }
   let api: WsApi | null = null;
   try {
-    api = await wsConnect(port, token, "127.0.0.1", 4000);
+    api = await wsConnect(port, token, cfg.host || "127.0.0.1", 4000);
     const n = Math.max(1, Math.min(100, Math.floor(Number(limit) || 30)));
     const r = await api.call("agent.action", { action: "conversations.list", limit: n }, { timeout: 10_000 });
     if (r?.timeout) return { ok: false, error: "要会话列表超时了" };

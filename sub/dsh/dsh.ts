@@ -19,7 +19,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { IS_MAC, IS_WINDOWS, executableFile, findExecutable, killTree } from "../../shared/platform.ts";
 
 export type DshPermission = "read-only" | "workspace-write" | "danger-full-access";
 export type DshConfig = {
@@ -42,7 +44,7 @@ export type DshConfig = {
 };
 
 export const DSH_DEFAULTS: DshConfig = {
-  dsh_exe: process.platform === "win32" ? "D:\\DSH\\DeepSeek Harness.exe" : "",
+  dsh_exe: IS_WINDOWS ? "D:\\DSH\\DeepSeek Harness.exe" : "",
   cli_js: "",
   default_cwd: "",
   permission_mode: "workspace-write",
@@ -68,29 +70,84 @@ export function normalizeDsh(raw: any): DshConfig {
   };
 }
 
-/** exe 与 cli.js 的实际路径。cli_js 留空就从 exe 目录推出来。 */
-export function dshPaths(cfg: DshConfig): { exe: string; cli: string } {
-  const exe = cfg.dsh_exe || DSH_DEFAULTS.dsh_exe;
-  const cli =
-    cfg.cli_js ||
-    join(dirname(exe), "resources", "app.asar", "dsh", "node_modules", "@deepseek-ai", "dsh-desktop-host", "lib", "cli.js");
-  return { exe, cli };
+/** 各平台的常见安装位置（配置留空或默认路径不存在时自动查找）。 */
+function platformExeCandidates(): string[] {
+  if (IS_WINDOWS) {
+    const local = process.env.LOCALAPPDATA || "";
+    return [
+      "D:\\DSH\\DeepSeek Harness.exe",
+      local ? join(local, "Programs", "DeepSeek Harness", "DeepSeek Harness.exe") : "",
+      local ? join(local, "DeepSeek Harness", "DeepSeek Harness.exe") : "",
+    ].filter(Boolean);
+  }
+  if (IS_MAC) {
+    return [
+      "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
+      join(homedir(), "Applications", "DeepSeek Harness.app", "Contents", "MacOS", "DeepSeek Harness"),
+      join(homedir(), ".local", "bin", "deepseek-harness"),
+    ];
+  }
+  return [
+    "/opt/DeepSeek Harness/deepseek-harness",
+    "/opt/deepseek-harness/deepseek-harness",
+    "/usr/bin/deepseek-harness",
+    "/usr/local/bin/deepseek-harness",
+    join(homedir(), ".local", "bin", "deepseek-harness"),
+  ];
+}
+
+function resolveExe(cfg: DshConfig): string {
+  const configured = (cfg.dsh_exe || "").trim();
+  if (configured && existsSync(configured)) return configured;
+  // 留空或默认路径不存在时，查 PATH 和常见安装位置
+  if (!configured || configured === DSH_DEFAULTS.dsh_exe || configured === "D:\\DSH\\DeepSeek Harness.exe") {
+    const onPath = findExecutable(["deepseek-harness", "dsh"]);
+    if (onPath) return onPath;
+    for (const candidate of platformExeCandidates()) {
+      if (existsSync(candidate) && (IS_WINDOWS || executableFile(candidate))) return candidate;
+    }
+  }
+  return configured || platformExeCandidates()[0] || "";
+}
+
+/** exe 与 cli.js 的实际路径；electron=false 表示直接调用独立 CLI（不走 --expose-internals cli.js）。 */
+export function dshPaths(cfg: DshConfig): { exe: string; cli: string; electron: boolean } {
+  const exe = resolveExe(cfg);
+  const derived =
+    exe
+      ? join(dirname(exe), "resources", "app.asar", "dsh", "node_modules", "@deepseek-ai", "dsh-desktop-host", "lib", "cli.js")
+      : "";
+  const electron =
+    !!cfg.cli_js ||
+    (!!exe &&
+      (/DeepSeek Harness/i.test(basename(exe)) ||
+        existsSync(join(dirname(exe), "resources", "app.asar")) ||
+        existsSync(join(dirname(exe), "resources", "app"))));
+  const cli = cfg.cli_js || (electron ? derived : "");
+  return { exe, cli, electron };
 }
 
 export function dshStatus(cfg: DshConfig): any {
-  const { exe, cli } = dshPaths(cfg);
-  const exe_ok = existsSync(exe);
+  const { exe, cli, electron } = dshPaths(cfg);
+  const exe_ok = !!exe && existsSync(exe);
   // app.asar 里的路径 existsSync 看不到（Electron 才认得），按 exe 在不在判。
-  const cli_ok = existsSync(cli) || /app\.asar[\\/]/i.test(cli);
+  // 独立 CLI 模式不需要 cli.js，cli_exists 跟随 exe 是否存在，避免 exe 缺失时误报 cli 已找到。
+  const cli_ok = electron ? existsSync(cli) || /app\.asar[\\/]/i.test(cli) : exe_ok;
   let version = "";
   if (exe_ok && cli_ok) {
     try {
-      const r = spawnSync(exe, ["--expose-internals", cli, "-V"], {
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-        timeout: 15000,
-        windowsHide: true,
-        encoding: "utf8",
-      });
+      const r = electron
+        ? spawnSync(exe, ["--expose-internals", cli, "-V"], {
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+            timeout: 15000,
+            windowsHide: IS_WINDOWS,
+            encoding: "utf8",
+          })
+        : spawnSync(exe, ["-V"], {
+            timeout: 15000,
+            windowsHide: IS_WINDOWS,
+            encoding: "utf8",
+          });
       const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim();
       const m = out.match(/\d+\.\d+\.\d+[-\w.]*/);
       version = m ? m[0] : out.split(/\r?\n/).filter((l) => l.trim())[0]?.slice(0, 60) ?? "";
@@ -102,6 +159,7 @@ export function dshStatus(cfg: DshConfig): any {
     ok: exe_ok && cli_ok,
     exe,
     cli,
+    mode: electron ? "electron" : "cli",
     exe_exists: exe_ok,
     cli_exists: cli_ok,
     version,
@@ -153,10 +211,10 @@ export function dshRun(
     patchFile?: string;
   },
 ): Promise<DshResult> {
-  const { exe, cli } = dshPaths(cfg);
+  const { exe, cli, electron } = dshPaths(cfg);
   const t0 = Date.now();
   const timeout = Math.max(5, opts.timeoutSeconds ?? cfg.timeout_seconds);
-  const args = ["--expose-internals", cli, "--profile", "headless"];
+  const args = electron ? ["--expose-internals", cli, "--profile", "headless"] : ["--profile", "headless"];
   if (opts.patchFile) args.push("--patch", opts.patchFile);
   args.push("--json");
   if (opts.sessionId) args.push("--session-id", opts.sessionId);
@@ -166,11 +224,10 @@ export function dshRun(
   return new Promise((resolve) => {
     const child = spawn(exe, args, {
       cwd: opts.cwd,
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      env: electron ? { ...process.env, ELECTRON_RUN_AS_NODE: "1" } : { ...process.env },
       stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      // 非 Windows 给子进程单独开一组，超时时能按组把 Electron 下面的孩子一起收。
-      detached: process.platform !== "win32",
+      windowsHide: IS_WINDOWS,
+      detached: !IS_WINDOWS,
     });
     let stdout = "";
     let stderr = "";
@@ -183,18 +240,10 @@ export function dshRun(
     child.stderr.on("data", (c: string) => (stderr += c));
     const timer = setTimeout(() => {
       timedOut = true;
-      // Electron 主进程下面还挂着子进程：只 kill 外壳会留孤儿，Windows 上连树一起收。
+      // Electron 主进程下面还挂着子进程：只 kill 外壳会留孤儿。
+      // Windows 用 taskkill /T /F；POSIX 因为 detached 起了新进程组，按 -pid 杀整组。
       try {
-        if (process.platform === "win32" && child.pid) {
-          const r = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
-          if (r.status !== 0) child.kill();
-        } else if (child.pid) {
-          try {
-            process.kill(-child.pid, "SIGTERM");
-          } catch {
-            child.kill();
-          }
-        } else child.kill();
+        if (!(child.pid && killTree(child.pid, { force: true }))) child.kill();
       } catch { try { child.kill(); } catch { /* 已退出 */ } }
     }, timeout * 1000);
 

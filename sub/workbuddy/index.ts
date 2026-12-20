@@ -71,16 +71,18 @@ async function listRuns(limit: number): Promise<any[]> {
 
 /** 派一句给 WorkBuddy。网关在跑时走 ACP 会话（拿得到 session_id、可续聊）；网关不在时退回 CLI -p。 */
 async function workbuddyRun(cfg: Config, prompt: string, sessionId?: string): Promise<any> {
+  const remote = !!cfg.acp_url;
   const acp = await workbuddyAcpReady(cfg);
   if (sessionId) {
-    if (!acp.ok) return { ok: false, error: "要续聊得走 ACP，但网关没起来：" + (acp.error || "") + "（在「运行」页点「起登录页」）" };
+    if (!acp.ok) return { ok: false, error: "要续聊得走 ACP，但网关没起来：" + (acp.error || "") + "（在「运行」页点「起登录页」或在设置里填局域网 ACP 地址/密码）" };
     return await workbuddyAcpRun(cfg, prompt, { sessionId, cwd: cfg.cwd || undefined });
   }
   if (acp.ok) {
     const r = await workbuddyAcpRun(cfg, prompt, { cwd: cfg.cwd || undefined });
-    if (r.ok) return r;
+    if (r.ok || remote) return r;
     // 网关在但 ACP 半路失败：退回 -p 再试一次，省得整次派活白费
   }
+  if (remote) return { ok: false, error: "局域网/指定 ACP 网关不可用：" + (acp.error || "未知原因") };
   return await workbuddyProbe(cfg, prompt);
 }
 
@@ -310,10 +312,10 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
 <section class="pg" id="pg-setup" hidden>
   <fieldset><legend>WorkBuddy</legend>
     <label for="wbhome">安装根目录</label>
-    <input id="wbhome" type="text" value="${esc(cfg.home)}" placeholder="D:\\WorkBuddy">
+    <input id="wbhome" type="text" value="${esc(cfg.home)}" placeholder="留空自动查找（Windows 如 D:\\WorkBuddy；Linux/macOS 查常见目录）">
     <p class="hint">下面按版本号分子目录，自动取最新那个；它升级换了版本号也能跟上。</p>
-    <label for="wbnode">node.exe（留空自动扫）</label>
-    <input id="wbnode" type="text" value="${esc(cfg.node_exe)}" placeholder="留空从 ~/.workbuddy/binaries/node/versions 找">
+    <label for="wbnode">node 可执行文件（留空自动扫）</label>
+    <input id="wbnode" type="text" value="${esc(cfg.node_exe)}" placeholder="留空从 ~/.workbuddy/binaries/node/versions、PATH 或宿主 node 找">
     <label for="wbcli">CLI 入口（留空自动扫）</label>
     <input id="wbcli" type="text" value="${esc(cfg.cli_js)}" placeholder="留空从 <安装根>/versions/*/resources/app.asar.unpacked/cli/bin/codebuddy 找">
     <label for="wbcwd">工作目录（会话 cwd，留空用宿主进程当前目录）</label>
@@ -329,6 +331,13 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     <label for="wbtokenfile">token 文件（WorkBuddy 插件写到这里）</label>
     <input id="wbtokenfile" type="text" value="${esc(cfg.token_file)}" placeholder="留空用 ~/.workbuddy/whalelife-token.json">
     <p class="hint">「接入说明」页签里有整段说明，喂给 WorkBuddy 让它自己写一个插件，把 token 写到这个文件。手填的优先级更高。</p>
+  </fieldset>
+  <fieldset><legend>局域网 ACP 网关（可选）</legend>
+    <label for="wbacpurl">ACP 网关地址</label>
+    <input id="wbacpurl" type="text" value="${esc(cfg.acp_url)}" placeholder="留空用本机 127.0.0.1:port；局域网示例 http://192.168.1.11:8765">
+    <label for="wbacppass">ACP 网关密码</label>
+    <input id="wbacppass" type="password" value="${esc(cfg.gateway_password)}" placeholder="留空读本机 ~/.codebuddy/settings.json 的 gateway.password">
+    <p class="hint">在运行 WorkBuddy 的机器上用 <code>codebuddy --serve --host 0.0.0.0 --port 8765</code>（或对应版本的 serve 命令）把网关开到局域网；在 WL 容器/其他机器上填这里的地址和网关密码，就能走 ACP 派活、续聊、列会话，不要求本机装 node/CLI。显式填了 acp_url 但网关不通时不会退回本机 -p。</p>
   </fieldset>
   <button id="save">保存</button>
 </section>
@@ -351,7 +360,7 @@ document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
   document.querySelectorAll(".pg").forEach(s=>s.hidden=(s.id!=="pg-"+b.dataset.pg));
 });
 $("save").onclick=async()=>{
-  const body={home:$("wbhome").value,node_exe:$("wbnode").value,cli_js:$("wbcli").value,port:Number($("wbport").value),auth_token:$("wbtoken").value,token_file:$("wbtokenfile").value,cwd:$("wbcwd").value};
+  const body={home:$("wbhome").value,node_exe:$("wbnode").value,cli_js:$("wbcli").value,port:Number($("wbport").value),auth_token:$("wbtoken").value,token_file:$("wbtokenfile").value,cwd:$("wbcwd").value,acp_url:$("wbacpurl").value,gateway_password:$("wbacppass").value};
   $("save").disabled=true;
   try{
     const r=await fetch("/plugins/agents/workbuddy/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -366,7 +375,13 @@ async function wbload(){
   const el=$("wbinfo");if(!el)return;el.textContent="读取中…";
   try{
     const j=await wbpost({action:"status"});
-    if(!j.ok||!j.found){el.textContent="读不到："+(j.error||"没找到");return;}
+    if(j.acp&&j.acp.ok){
+      el.textContent="ACP 网关在线"+(j.acp.pid?"（pid "+j.acp.pid+"）":"")
+        +(j.found?" · 本地 CLI "+(j.cli_version||j.version||"?"):" · 远程模式（无需本机 CLI）")
+        +(j.token&&j.token.found?" · token 有了（"+(j.token.source==="config"?"手填":"文件")+"）":"");
+      return;
+    }
+    if(!j.ok||!j.found){el.textContent="读不到："+(j.error||"没找到")+(j.acp&&!j.acp.ok?" · ACP："+(j.acp.error||"未就绪"):"");return;}
     el.textContent="CLI "+(j.cli_version||j.version||"?")
       +(j.token&&j.token.found?(" · token 有了（"+(j.token.source==="config"?"手填":"文件")+"）"):" · 还没拿到 token")
       +(j.version_changed?" · 它从 "+j.version_changed.from+" 变成了 "+j.version_changed.to:"");

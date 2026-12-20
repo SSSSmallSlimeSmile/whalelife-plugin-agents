@@ -19,6 +19,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type { WorkBuddyConfig } from "./workbuddy.ts";
+import { IS_MAC, IS_WINDOWS } from "../../shared/platform.ts";
 
 export type AcpReady = { ok: boolean; error?: string; pid?: number };
 
@@ -33,20 +34,35 @@ export type AcpRunResult = {
 };
 
 export function acpBase(cfg: WorkBuddyConfig): string {
+  if (cfg.acp_url) return cfg.acp_url.replace(/\/+$/, "");
   return `http://127.0.0.1:${cfg.port || 8765}`;
+}
+
+/** 先用设置里填的网关密码；留空再读本机 ~/.codebuddy/settings.json。 */
+function gatewayPasswordFor(cfg: WorkBuddyConfig): string {
+  return cfg.gateway_password || readGatewayPassword();
 }
 
 /** 网关密码：~/.codebuddy/settings.json → gateway.password。只读，不发请求。 */
 export function readGatewayPassword(): string {
-  try {
-    const raw = readFileSync(join(homedir(), ".codebuddy", "settings.json"), "utf8");
-    const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
-    const j = JSON.parse(text);
-    const pw = j?.gateway?.password;
-    return typeof pw === "string" ? pw.trim() : "";
-  } catch {
-    return "";
+  const candidates = [join(homedir(), ".codebuddy", "settings.json")];
+  if (!IS_WINDOWS) {
+    const configBase = IS_MAC ? join(homedir(), "Library", "Application Support") : process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+    candidates.push(join(configBase, "codebuddy", "settings.json"));
+    candidates.push(join(configBase, "CodeBuddy", "settings.json"));
   }
+  for (const file of candidates) {
+    try {
+      const raw = readFileSync(file, "utf8");
+      const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+      const j = JSON.parse(text);
+      const pw = j?.gateway?.password;
+      if (typeof pw === "string" && pw.trim()) return pw.trim();
+    } catch {
+      /* 试下一个候选路径 */
+    }
+  }
+  return "";
 }
 
 async function f(url: string, init: any, ms: number): Promise<Response> {
@@ -62,8 +78,8 @@ async function f(url: string, init: any, ms: number): Promise<Response> {
 /** 网关在不在、密码读不读得到。只读，不改任何东西。 */
 export async function workbuddyAcpReady(cfg: WorkBuddyConfig): Promise<AcpReady> {
   const base = acpBase(cfg);
-  const pw = readGatewayPassword();
-  if (!pw) return { ok: false, error: "读不到网关密码（~/.codebuddy/settings.json 的 gateway.password 为空或缺失）" };
+  const pw = gatewayPasswordFor(cfg);
+  if (!pw) return { ok: false, error: "读不到网关密码（设置里填 gateway_password，或本机 ~/.codebuddy/settings.json 的 gateway.password 为空/缺失）" };
   try {
     const r = await f(base + "/api/v1/health", { headers: { "x-codebuddy-request": "1", authorization: `Bearer ${pw}` } }, 4000);
     if (!r.ok) return { ok: false, error: `网关健康检查 HTTP ${r.status}` };
@@ -108,7 +124,7 @@ export async function workbuddyAcpRun(
   opts: { sessionId?: string; cwd?: string; timeoutMs?: number } = {},
 ): Promise<AcpRunResult> {
   const base = acpBase(cfg);
-  const pw = readGatewayPassword();
+  const pw = gatewayPasswordFor(cfg);
   const t0 = Date.now();
   const secs = () => Math.round((Date.now() - t0) / 100) / 10;
   if (!pw) return { ok: false, error: "读不到网关密码（~/.codebuddy/settings.json 的 gateway.password 为空或缺失）" };
@@ -208,8 +224,8 @@ export async function workbuddyAcpRun(
 /** 列会话（需网关在跑）。GET /api/v1/sessions?cwd=*，按更新时间倒序。 */
 export async function workbuddyAcpSessions(cfg: WorkBuddyConfig, limit = 20): Promise<{ ok: boolean; items?: any[]; error?: string }> {
   const base = acpBase(cfg);
-  const pw = readGatewayPassword();
-  if (!pw) return { ok: false, error: "读不到网关密码（~/.codebuddy/settings.json）" };
+  const pw = gatewayPasswordFor(cfg);
+  if (!pw) return { ok: false, error: "读不到网关密码（设置里填 gateway_password，或本机 ~/.codebuddy/settings.json）" };
   try {
     const r = await f(base + "/api/v1/sessions?cwd=*", { headers: { "x-codebuddy-request": "1", authorization: `Bearer ${pw}` } }, 8000);
     if (!r.ok) return { ok: false, error: `HTTP ${r.status}` };

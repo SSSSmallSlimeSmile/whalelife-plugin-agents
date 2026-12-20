@@ -26,6 +26,7 @@ import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
+import { IS_MAC, IS_WINDOWS, executableFile, findExecutable, isAlive } from "../../shared/platform.ts";
 
 export type AntigravityConfig = {
   /** 安装根，下面找 resources/bin/language_server.exe。留空按默认位置。 */
@@ -75,16 +76,39 @@ export function antigravityHome(): string {
   return join(homedir(), ".gemini", "antigravity");
 }
 
-/** 找 language_server.exe。默认在 %LOCALAPPDATA%\Programs\antigravity\resources\bin。 */
+/** 找 language_server（Windows 是 .exe，Linux/macOS 无扩展名）。 */
 export function findExe(installDir: string): string | null {
+  const name = IS_WINDOWS ? "language_server.exe" : "language_server";
   const cands: string[] = [];
-  if (installDir) cands.push(join(installDir, "resources", "bin", "language_server.exe"));
-  const local = process.env.LOCALAPPDATA;
-  if (local) cands.push(join(local, "Programs", "antigravity", "resources", "bin", "language_server.exe"));
-  cands.push(join(homedir(), "AppData", "Local", "Programs", "antigravity", "resources", "bin", "language_server.exe"));
+  if (installDir) {
+    for (const rel of [
+      join("resources", "bin", name),
+      join("resources", "bin", "language_server"),
+      join("Contents", "Resources", "bin", name),
+      join("bin", name),
+      name,
+    ]) cands.push(join(installDir, rel));
+  }
+  if (IS_WINDOWS) {
+    const local = process.env.LOCALAPPDATA;
+    if (local) cands.push(join(local, "Programs", "antigravity", "resources", "bin", name));
+    cands.push(join(homedir(), "AppData", "Local", "Programs", "antigravity", "resources", "bin", name));
+  } else if (IS_MAC) {
+    cands.push("/Applications/Antigravity.app/Contents/Resources/bin/language_server");
+    cands.push(join(homedir(), "Applications", "Antigravity.app", "Contents", "Resources", "bin", "language_server"));
+    cands.push("/Applications/antigravity.app/Contents/Resources/bin/language_server");
+    cands.push("/opt/homebrew/bin/language_server");
+  } else {
+    cands.push(join(homedir(), ".local", "share", "antigravity", "resources", "bin", "language_server"));
+    cands.push("/opt/antigravity/resources/bin/language_server");
+    cands.push("/usr/share/antigravity/resources/bin/language_server");
+    cands.push(join(homedir(), ".local", "bin", "language_server"));
+  }
+  const onPath = findExecutable(["language_server", "antigravity-language-server"]);
+  if (onPath) cands.push(onPath);
   for (const c of cands) {
     try {
-      if (statSync(c).isFile()) return c;
+      if (statSync(c).isFile() && (IS_WINDOWS || executableFile(c))) return c;
     } catch {
       /* 继续找下一个 */
     }
@@ -95,12 +119,7 @@ export function findExe(installDir: string): string | null {
 type Daemon = { pid: number; port: number; csrf: string; version: string; file: string; mtime: number };
 
 function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e: any) {
-    return e?.code === "EPERM"; // 存在但没权限，也算活着
-  }
+  return isAlive(pid);
 }
 
 /** 读 daemon 目录下所有 hub_*.json，挑 pid 活着、mtime 最新的那个。 */
@@ -157,7 +176,7 @@ export async function antigravityStatus(cfg: AntigravityConfig): Promise<Antigra
   const version = d?.version ?? "";
   const changed = !!(cfg.version_seen && version && cfg.version_seen !== version);
   let reason: string | undefined;
-  if (!exe) reason = "没找到 language_server.exe，Antigravity 可能没装";
+  if (!exe) reason = "没找到 language_server，Antigravity 可能没装";
   else if (!d) reason = "没找到活着的 daemon。Antigravity 开着吗？";
   return {
     ok: !!exe && !!d,
@@ -380,7 +399,7 @@ export async function antigravityAsk(
   opts?: { sessionId?: string },
 ): Promise<AntigravityResult> {
   const exe = findExe(cfg.install_dir);
-  if (!exe) return { ok: false, error: "没找到 language_server.exe。Antigravity 装了没有？" };
+  if (!exe) return { ok: false, error: "没找到 language_server。Antigravity 装了没有？" };
   const daemon = findDaemon(cfg);
   if (!daemon) return { ok: false, error: "没找到活着的 Antigravity daemon。先把 IDE 开起来。" };
 

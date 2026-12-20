@@ -269,7 +269,7 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
 <section class="pg" id="pg-setup" hidden>
   <fieldset><legend>设置</legend>
     <label for="install_dir">安装目录</label>
-    <input id="install_dir" type="text" value="${esc(cfg.install_dir)}">
+    <input id="install_dir" type="text" value="${esc(cfg.install_dir)}" placeholder="留空自动查找（Windows: resources\\bin\\language_server.exe；Linux/macOS: resources/bin/language_server）">
     <label for="address">服务地址</label>
     <input id="address" type="text" value="${esc(cfg.address)}">
     <label for="csrf_token">CSRF 令牌</label>

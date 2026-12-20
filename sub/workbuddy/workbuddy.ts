@@ -17,6 +17,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { IS_MAC, IS_WINDOWS, executableFile, findExecutable } from "../../shared/platform.ts";
 
 export type WorkBuddyConfig = {
   /** WorkBuddy 安装根，下面按版本号分子目录。留空用 D:\\WorkBuddy。 */
@@ -35,10 +36,14 @@ export type WorkBuddyConfig = {
   token_file: string;
   /** 会话的 cwd（ACP session/new 用）。留空用宿主进程的当前目录。 */
   cwd: string;
+  /** 局域网/远程 ACP 网关地址，如 http://192.168.1.11:8765；留空用本机 127.0.0.1:port。 */
+  acp_url: string;
+  /** ACP 网关密码（对应 ~/.codebuddy/settings.json 的 gateway.password）；留空时读本机 settings.json。 */
+  gateway_password: string;
 };
 
 export const WORKBUDDY_DEFAULTS: WorkBuddyConfig = {
-  home: "D:\\WorkBuddy",
+  home: IS_WINDOWS ? "D:\\WorkBuddy" : "",
   node_exe: "",
   cli_js: "",
   port: 8765,
@@ -46,9 +51,12 @@ export const WORKBUDDY_DEFAULTS: WorkBuddyConfig = {
   auth_token: "",
   token_file: "",
   cwd: "",
+  acp_url: "",
+  gateway_password: "",
 };
 
 export function normalizeWorkBuddy(raw: any): WorkBuddyConfig {
+  const acpUrl = typeof raw?.acp_url === "string" ? raw.acp_url.trim().replace(/\/+$/, "") : "";
   return {
     home: typeof raw?.home === "string" && raw.home.trim() ? raw.home.trim() : WORKBUDDY_DEFAULTS.home,
     node_exe: typeof raw?.node_exe === "string" ? raw.node_exe.trim() : "",
@@ -58,6 +66,8 @@ export function normalizeWorkBuddy(raw: any): WorkBuddyConfig {
     auth_token: typeof raw?.auth_token === "string" ? raw.auth_token.trim() : "",
     token_file: typeof raw?.token_file === "string" ? raw.token_file.trim() : "",
     cwd: typeof raw?.cwd === "string" ? raw.cwd.trim() : "",
+    acp_url: acpUrl ? (/^https?:\/\//i.test(acpUrl) ? acpUrl : "http://" + acpUrl) : "",
+    gateway_password: typeof raw?.gateway_password === "string" ? raw.gateway_password.trim() : "",
   };
 }
 
@@ -127,41 +137,74 @@ function versionDirs(dir: string): string[] {
   }
 }
 
+/** 各平台常见的 WorkBuddy/CodeBuddy 安装根目录（配置留空时按顺序找）。 */
+function platformWorkBuddyRoots(): string[] {
+  if (IS_WINDOWS) {
+    return ["D:\\WorkBuddy", "C:\\Program Files\\WorkBuddy"];
+  }
+  if (IS_MAC) {
+    return [
+      "/Applications/WorkBuddy.app/Contents",
+      join(homedir(), "Applications", "WorkBuddy.app", "Contents"),
+      "/Applications/CodeBuddy.app/Contents",
+    ];
+  }
+  return [
+    "/opt/WorkBuddy",
+    "/opt/CodeBuddy",
+    "/usr/share/workbuddy",
+    "/usr/lib/workbuddy",
+    join(homedir(), ".local", "share", "WorkBuddy"),
+  ];
+}
+
 /** 扫 node 和 CLI 的实际路径。每次都现扫，升级换版本号也能跟上。 */
 export function findToolchain(cfg: WorkBuddyConfig): {
   node: string;
   cli: string;
   version: string;
-  node_from: "config" | "scan" | "";
+  node_from: "config" | "scan" | "path" | "host" | "";
   cli_from: "config" | "scan" | "";
 } {
   let node = existsSync(cfg.node_exe) ? cfg.node_exe : "";
-  let node_from: "config" | "scan" | "" = node ? "config" : "";
+  let node_from: "config" | "scan" | "path" | "host" | "" = node ? "config" : "";
   if (!node) {
     const root = join(homedir(), ".workbuddy", "binaries", "node", "versions");
+    const names = IS_WINDOWS ? ["node.exe"] : [join("bin", "node"), "node"];
     for (const v of versionDirs(root)) {
-      const p = join(root, v, "node.exe");
-      if (existsSync(p)) {
-        node = p;
+      let found = "";
+      for (const name of names) {
+        const p = join(root, v, name);
+        if (executableFile(p)) { found = p; break; }
+      }
+      if (found) {
+        node = found;
         node_from = "scan";
         break;
       }
     }
   }
-  if (!node && process.platform !== "win32") {
-    // 非 Windows：没那套 node.exe 版本目录。宿主自己就是 node，跑它的 .mjs CLI 没问题。
-    node = process.execPath;
-    node_from = "scan";
+  if (!node) {
+    const onPath = findExecutable(["node"]);
+    if (onPath) {
+      node = onPath;
+      node_from = "path";
+    } else if (executableFile(process.execPath)) {
+      node = process.execPath;
+      node_from = "host";
+    }
   }
 
   let cli = existsSync(cfg.cli_js) ? cfg.cli_js : "";
   let cli_from: "config" | "scan" | "" = cli ? "config" : "";
   let version = "";
-  const roots = [cfg.home, "D:\\WorkBuddy", "C:\\Program Files\\WorkBuddy"].filter(Boolean);
+  const roots = [cfg.home, ...platformWorkBuddyRoots()].filter(Boolean);
   for (const root of roots) {
     for (const v of versionDirs(join(root, "versions"))) {
-      const p = join(root, "versions", v, "resources", "app.asar.unpacked", "cli", "bin", "codebuddy");
-      if (existsSync(p)) {
+      const base = join(root, "versions", v, "resources", "app.asar.unpacked", "cli", "bin");
+      for (const name of ["codebuddy", "codebuddy.js", "codebuddy.cjs"]) {
+        const p = join(base, name);
+        if (!existsSync(p)) continue;
         if (!version) version = v;
         if (!cli) {
           cli = p;
@@ -169,6 +212,7 @@ export function findToolchain(cfg: WorkBuddyConfig): {
         }
         break;
       }
+      if (cli) break;
     }
     if (cli) break;
   }
@@ -211,7 +255,7 @@ export async function workbuddyStatus(cfg: WorkBuddyConfig) {
       node: t.node,
       cli: t.cli,
       version: t.version,
-      error: !t.node ? "没找到 node.exe" : "没找到 CLI 入口 codebuddy",
+      error: !t.node ? "没找到 node 可执行文件" : "没找到 CLI 入口 codebuddy",
       token: tokenInfo,
       token_file: tokenFile,
     };
@@ -246,7 +290,7 @@ export async function workbuddyStatus(cfg: WorkBuddyConfig) {
 /** 发一句，看它认不认登录。认就回文本，不认回「要登录」。 */
 export async function workbuddyProbe(cfg: WorkBuddyConfig, prompt: string) {
   const t = findToolchain(cfg);
-  if (!t.node || !t.cli) return { ok: false, error: "没找到 node.exe 或 CLI 入口，去设置里填" };
+  if (!t.node || !t.cli) return { ok: false, error: "没找到 node 或 CLI 入口，去设置里填" };
   const started = Date.now();
   const tk = readWorkBuddyToken(cfg);
   const r = spawnSync(t.node, [t.cli, "-p", prompt, "--output-format", "text"], {
@@ -278,36 +322,80 @@ export async function workbuddyProbe(cfg: WorkBuddyConfig, prompt: string) {
   };
 }
 
-/** 生成一个登录用的 bat，起一个真终端窗口跑 TUI。 */
+/** 生成一个登录脚本（Windows .bat / POSIX .sh），起一个真终端窗口跑 TUI。 */
 export function workbuddyLoginScript(cfg: WorkBuddyConfig, dataDir: string) {
   const t = findToolchain(cfg);
-  if (!t.node || !t.cli) throw new Error(!t.node ? "没找到 node.exe" : "没找到 CLI 入口 codebuddy");
+  if (!t.node || !t.cli) throw new Error(!t.node ? "没找到 node 可执行文件" : "没找到 CLI 入口 codebuddy");
   mkdirSync(dataDir, { recursive: true });
-  const bat = join(dataDir, "workbuddy-login.bat");
+  if (IS_WINDOWS) {
+    const bat = join(dataDir, "workbuddy-login.bat");
+    const body = [
+      "@echo off",
+      "chcp 65001 >nul",
+      'set "CODEBUDDY_FORCE_LITE_WB_BUNDLE=1"',
+      'set "NO_COLOR=1"',
+      `title WorkBuddy CLI 登录`,
+      `cd /d "%USERPROFILE%"`,
+      `"${t.node}" "${t.cli}" %*`,
+      "echo.",
+      "echo --- 退出后这个窗口可以关掉 ---",
+      "pause",
+      "",
+    ].join("\r\n");
+    writeFileSync(bat, body, "utf8");
+    return { bat, node: t.node, cli: t.cli };
+  }
+  const script = join(dataDir, IS_MAC ? "workbuddy-login.command" : "workbuddy-login.sh");
+  const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   const body = [
-    "@echo off",
-    "chcp 65001 >nul",
-    'set "CODEBUDDY_FORCE_LITE_WB_BUNDLE=1"',
-    'set "NO_COLOR=1"',
-    `title WorkBuddy CLI 登录`,
-    `cd /d "%USERPROFILE%"`,
-    `"${t.node}" "${t.cli}" %*`,
-    "echo.",
-    "echo --- 退出后这个窗口可以关掉 ---",
-    "pause",
+    "#!/bin/sh",
+    "export CODEBUDDY_FORCE_LITE_WB_BUNDLE=1",
+    "export NO_COLOR=1",
+    'cd "$HOME" || true',
+    `exec ${quote(t.node)} ${quote(t.cli)} "$@"`,
     "",
-  ].join("\r\n");
-  writeFileSync(bat, body, "utf8");
-  return { bat, node: t.node, cli: t.cli };
+  ].join("\n");
+  writeFileSync(script, body, { encoding: "utf8", mode: 0o700 });
+  return { bat: script, node: t.node, cli: t.cli };
 }
 
-/** 把这个 bat 用 start 拉起来，独立进程树，宿主退出也不带走。 */
-export function workbuddyOpenLogin(bat: string) {
-  const child = spawn(process.env.ComSpec || "cmd.exe", ["/c", "start", "", bat], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: false,
-  });
-  child.unref();
-  return true;
+/** 把这个登录脚本用系统终端拉起来，独立进程树，宿主退出也不带走。 */
+export function workbuddyOpenLogin(script: string) {
+  if (IS_WINDOWS) {
+    const child = spawn(process.env.ComSpec || "cmd.exe", ["/c", "start", "", script], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: false,
+    });
+    child.unref();
+    return true;
+  }
+  const terminals: Array<[string, string[]]> = IS_MAC
+    ? [["open", ["-a", "Terminal", script]], ["open", [script]]]
+    : [
+        ["x-terminal-emulator", ["-e", script]],
+        ["gnome-terminal", ["--", script]],
+        ["konsole", ["-e", script]],
+        ["xfce4-terminal", ["-x", script]],
+        ["xterm", ["-e", script]],
+      ];
+  for (const [cmd, args] of terminals) {
+    const found = findExecutable([cmd]);
+    if (!found) continue;
+    try {
+      const child = spawn(found, args, { detached: true, stdio: "ignore" });
+      child.unref();
+      return true;
+    } catch {
+      /* 试下一个终端 */
+    }
+  }
+  // 没有图形终端时至少把登录脚本作为后台进程拉起来（没有 TTY 时 TUI 可能直接退出）
+  try {
+    const child = spawn(script, [], { detached: true, stdio: "ignore" });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
 }
