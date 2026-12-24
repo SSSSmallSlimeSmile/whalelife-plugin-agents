@@ -76,7 +76,7 @@ export function normalizeMarvis(raw: any): MarvisConfig {
     install_dir: typeof raw?.install_dir === "string" && raw.install_dir.trim() ? raw.install_dir.trim() : MARVIS_DEFAULTS.install_dir,
     port: Number(raw?.port) >= 1 && Number(raw?.port) <= 65535 ? Math.floor(Number(raw.port)) : 0,
     token: typeof raw?.token === "string" && raw.token.trim().length >= 8 ? raw.token.trim() : "",
-    timeout_seconds: Number(raw?.timeout_seconds) > 0 ? Math.min(300, Math.floor(Number(raw.timeout_seconds))) : MARVIS_DEFAULTS.timeout_seconds,
+    timeout_seconds: Number(raw?.timeout_seconds) > 0 ? Math.min(540, Math.floor(Number(raw.timeout_seconds))) : MARVIS_DEFAULTS.timeout_seconds,
     conversation_id: typeof raw?.conversation_id === "string" ? raw.conversation_id.trim() : "",
     version_seen: typeof raw?.version_seen === "string" ? raw.version_seen.trim() : "",
     host: typeof raw?.host === "string" && raw.host.trim() ? raw.host.trim() : MARVIS_DEFAULTS.host,

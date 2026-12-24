@@ -98,7 +98,7 @@ export async function apply(ctx: Context) {
       properties: {
         prompt: { type: "string", description: "要它做什么" },
         conversation_id: { type: "string", description: "接某个已有对话，省略用最近一条" },
-        timeout_seconds: { type: "integer", description: "最多等几秒，默认按配置的 90" },
+        timeout_seconds: { type: "integer", description: "任务时间上限（秒），默认 90，最长 540（宿主插件调用默认 600 秒就切，留了余量）" },
       },
       required: ["prompt"],
     },
@@ -117,7 +117,7 @@ export async function apply(ctx: Context) {
               : cfg.conversation_id,
         };
         const t = Number(args?.timeout_seconds);
-        if (t > 0) use.timeout_seconds = Math.min(300, Math.floor(t));
+        if (t > 0) use.timeout_seconds = Math.min(540, Math.floor(t));
         const t0 = Date.now();
         const r = await marvisAsk(use, prompt);
         await recordRun(prompt, r, t0);
@@ -163,7 +163,7 @@ export async function apply(ctx: Context) {
       const prompt = String(body?.prompt ?? "").trim();
       if (!prompt) return reply(400, { ok: false, error: "prompt 不能为空" });
       const t = Number(body?.timeout_seconds);
-      const use: Config = t > 0 ? { ...cfg, timeout_seconds: Math.min(300, Math.floor(t)) } : cfg;
+      const use: Config = t > 0 ? { ...cfg, timeout_seconds: Math.min(540, Math.floor(t)) } : cfg;
       const t0 = Date.now();
       const r = await marvisAsk(use, prompt);
       await recordRun(prompt, r, t0);
@@ -291,9 +291,9 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     <div class="row">
       <div><label for="mvhost">网关主机（默认 127.0.0.1）</label><input id="mvhost" type="text" value="${esc(cfg.host)}" placeholder="127.0.0.1；局域网/端口转发填网关所在 IP"></div>
       <div><label for="mvport">网关端口</label><input id="mvport" type="number" min="0" max="65535" value="${cfg.port}"></div>
-      <div><label for="mvtimeout">最多等（秒）</label><input id="mvtimeout" type="number" min="5" max="300" value="${cfg.timeout_seconds}"></div>
+      <div><label for="mvtimeout">任务时间上限（秒）</label><input id="mvtimeout" type="number" min="5" max="540" value="${cfg.timeout_seconds}"></div>
     </div>
-    <p class="hint">端口填 0 就按日志里报的来。局域网远程使用时手填 token、网关主机和端口即可，不要求本机有 Marvis 安装目录/日志；需要把 Marvis 本地网关端口暴露到局域网（或做端口转发）。</p>
+    <p class="hint">「任务时间上限」= 这边最多等它多久：默认 90 秒，最长 540 秒——宿主一次插件调用默认 600 秒就会把插件切成故障，所以封顶留了 60 秒余量；超时会断开、报「等了 N 秒还没说完」，Marvis 那边还在跑。端口填 0 就按日志里报的来。局域网远程使用时手填 token、网关主机和端口即可，不要求本机有 Marvis 安装目录/日志；需要把 Marvis 本地网关端口暴露到局域网（或做端口转发）。</p>
     <label for="mvtoken">token（一般不用填）</label>
     <input id="mvtoken" type="text" value="${esc(cfg.token)}" placeholder="留空自动从日志里捞，它每次启动都会换">
     <label for="mvconv">固定对话 id</label>

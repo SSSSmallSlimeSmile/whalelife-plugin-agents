@@ -12,6 +12,7 @@ codex exec -s <sandbox> -c approval_policy="never" --skip-git-repo-check --json 
 ```
 
 - `-s` 只有 read-only / workspace-write 两档（设置页「默认沙箱」）
+- 设置页填了「额外可写目录」且 sandbox 是 `workspace-write` 时，命令里追加 `-c sandbox_workspace_write.writable_roots=['…']`（只影响可写根，`cwd` 仍是基础目录）
 - `--json` 事件流：第一行 `thread.started` 里带 `thread_id`
 - `-o` 把最后回答写进文件
 - `-m` / `-c model_reasoning_effort` 可选，设置页留空就不传

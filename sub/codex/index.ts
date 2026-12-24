@@ -138,6 +138,8 @@ type Config = {
   default_sandbox: Sandbox;
   /** 默认工作目录。留空用 data/work。 */
   default_cwd: string;
+  /** 额外允许写的目录（分号分隔的绝对路径）。只在 workspace-write 下生效，cwd 之外再加这几棵。 */
+  writable_roots: string;
   /** 连一个已开启监听的 app-server。现在 GUI 不开端口，留空即可。 */
   server_url: string;
   /** 单次最长跑多少分钟；超过这个数状态里标「超时」（不自动杀，用 codex_stop 停）。 */
@@ -162,6 +164,7 @@ const DEFAULTS: Config = {
   codex_exe: "",
   default_sandbox: "read-only",
   default_cwd: "",
+  writable_roots: "",
   server_url: "",
   max_minutes: 20,
   keep_runs: 24,
@@ -186,11 +189,31 @@ function normalizeProxy(raw: any): string {
   return s;
 }
 
+/** 额外可写目录：分号或换行分隔的绝对路径；相对路径丢掉、重复去重。 */
+function parseRoots(raw: any): string[] {
+  const list: any[] = Array.isArray(raw) ? raw : String(raw ?? "").split(/[;\n]/);
+  const out: string[] = [];
+  for (const item of list) {
+    const t = String(item ?? "").trim().replace(/^"+|"+$/g, "");
+    if (!t) continue;
+    if (!/^[A-Za-z]:[\\/]/.test(t) && !t.startsWith("/")) continue;
+    if (!out.includes(t)) out.push(t);
+  }
+  return out;
+}
+function normalizeWritableRoots(raw: any): string { return parseRoots(raw).join(";"); }
+/** TOML 字符串字面量：没单引号就用字面量串，否则退回基本串并转义反斜杠。 */
+function tomlStr(s: string): string {
+  if (!s.includes("'")) return "'" + s + "'";
+  return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
 function normalize(raw: any): Config {
   return {
     codex_exe: typeof raw?.codex_exe === "string" ? raw.codex_exe.trim() : "",
     default_sandbox: raw?.default_sandbox === "workspace-write" ? "workspace-write" : "read-only",
     default_cwd: typeof raw?.default_cwd === "string" ? raw.default_cwd.trim() : "",
+    writable_roots: normalizeWritableRoots(raw?.writable_roots),
     server_url: typeof raw?.server_url === "string" ? raw.server_url.trim() : "",
     max_minutes: Number(raw?.max_minutes) > 0 ? Math.min(600, Math.floor(Number(raw.max_minutes))) : DEFAULTS.max_minutes,
     keep_runs: Number(raw?.keep_runs) > 0 ? Math.min(500, Math.floor(Number(raw.keep_runs))) : DEFAULTS.keep_runs,
@@ -409,6 +432,11 @@ export async function apply(ctx: Context) {
     if (model) args.push("-m", model);
     const reasoning = opts.reasoning?.trim() || cfg.reasoning_effort;
     if (reasoning) args.push("-c", `model_reasoning_effort="${reasoning}"`);
+    // 不存在的目录直接跳过（写错的路径交给 Codex 可能起不来）；只把真有的交给沙箱
+    const extraRoots = parseRoots(cfg.writable_roots).filter((r) => { try { return existsSync(r); } catch { return false; } });
+    if (sandbox === "workspace-write" && extraRoots.length) {
+      args.push("-c", `sandbox_workspace_write.writable_roots=[${extraRoots.map(tomlStr).join(", ")}]`);
+    }
     if (opts.resume) args.push("resume", opts.resume);
     args.push(opts.prompt);
 
@@ -1047,6 +1075,9 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     <label for="cwd">默认工作目录</label>
     <input id="cwd" type="text" value="${esc(cfg.default_cwd)}" placeholder="留空用 data/work">
     <p class="hint">别指到有 AGENTS.md 的仓库根上——Codex 会往上找到它，把整份内容当指令读进去。</p>
+    <label for="wroots">额外可写目录（分号分隔）</label>
+    <input id="wroots" type="text" value="${esc(cfg.writable_roots)}" placeholder="例如 K:\WhaleLife\whalelife\work；留空 = 只写工作目录">
+    <p class="hint">只在 workspace-write 下生效。cwd 保持不变（仍是上面那个，不会引来 AGENTS.md），另外把这几棵目录交给沙箱当可写根。</p>
     <label for="model">默认模型</label>
     ${catalog.length
       ? `<select id="model"><option value="">跟随 Codex 自己的配置（config.toml）</option>${catalog.map((m) => `<option value="${esc(m.slug)}" ${cfg.model === m.slug ? "selected" : ""}>${esc(m.display)}（${esc(m.slug)}）</option>`).join("")}${cfg.model && !catalog.some((m) => m.slug === cfg.model) ? `<option value="${esc(cfg.model)}" selected>${esc(cfg.model)}（不在目录里，原样传）</option>` : ""}</select>`
@@ -1120,7 +1151,7 @@ document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
 $("save").onclick=async()=>{
   const body={codex_exe:$("exe").value,default_sandbox:$("sandbox").value,default_cwd:$("cwd").value,
     server_url:$("server").value,max_minutes:Number($("maxmin").value),keep_runs:Number($("keep").value),model:$("model").value,reasoning_effort:$("reasoning").value,
-    gateway_token:$("gtoken").value,gateway_upstream_port:Number($("gport").value),proxy:$("proxy").value};
+    gateway_token:$("gtoken").value,gateway_upstream_port:Number($("gport").value),proxy:$("proxy").value,writable_roots:$("wroots").value};
   $("save").disabled=true;
   try{
     const r=await fetch("/plugins/agents/codex/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});

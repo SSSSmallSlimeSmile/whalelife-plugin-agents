@@ -12,6 +12,7 @@
 - 日志在 `%LOCALAPPDATA%\Temp\Tencent\Marvis\logs\Marvis.log`，也会去安装目录下找。
 - 设置里有「固定对话 id」：填了就带 `conversation_id`，留空用最近一条。
   旁边「列出会话」按钮从 `agent.action → conversations.list` 拉列表，选一条填进 id。
+- 任务时间上限在设置里调：默认 90 秒，最长 540 秒（管这边等多久；宿主一次插件调用默认 600 秒就切，所以封顶 540；超时会断开、报「等了 N 秒还没说完」，Marvis 那边还在跑）。
 - 会列出会话的连接：`agent.action`，`{ "action": "conversations.list", "limit": 30 }`。
 - **局域网 / 远程**：设置里可改 `host`（默认 `127.0.0.1`）和 `port`，并手填 `token`；此时不要求本机有 Marvis 安装目录或日志（需要自行把 Marvis 的本地 WebSocket 网关端口通过端口转发/隧道暴露到局域网）。
 

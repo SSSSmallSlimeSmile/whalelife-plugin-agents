@@ -59,6 +59,7 @@ exe 路径带版本号（26.1117 → 26.1120），写死会烂，所以从 `Get-
 | 基础目录 | 无头跑的 `cwd`。**必须独立**，见下面坑 3 |
 | 超时 | 只是状态里标出来，不会自动杀进程 |
 | sandbox | 默认 `read-only`；要给 `workspace-write` 它才改得动文件 |
+| 额外可写目录 | 分号分隔的绝对路径；只在 `workspace-write` 下生效。`cwd` 不变（仍用上面那个基础目录，不引来 AGENTS.md），另外把这几棵目录交给沙箱当可写根。不存在的路径会被跳过 |
 
 ### Codex 工具
 
@@ -148,6 +149,7 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 
 ## 版本
 
+- 0.5.1 — 新增「额外可写目录」（workspace-write 下给 `cwd` 之外的目录当可写根）；`marvis_run` / 设置页「任务时间上限」300 → 540 秒（宿主插件调用默认 600 秒就切，故封顶 540）
 - 0.5.x — 新增 `sub/opencode`（OpenCode HTTP API，本机自动发现 / 局域网 `server_url` + 密码，CLI 回退）；WorkBuddy ACP / Marvis 网关支持局域网配置；Windows / Linux / macOS 跨平台支持
 - 0.4.x — 拆成父子插件：父页总览、各子插件「运行 / 设置」两页签与最近几次、新增 `sub/dsh`
 - 0.3.x — 并向 `marvis_run`（同步等答案）与 WorkBuddy 登录页，同一层壳换后端
