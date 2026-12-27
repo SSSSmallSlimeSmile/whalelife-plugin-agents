@@ -4,3 +4,4 @@ description: 管理 WorkBuddy 登录服务，检查 CLI 并试用。
 version: 0.5.1
 apiVersion: "1.0.0"
 depends: [web, tools]
+hibernation: true

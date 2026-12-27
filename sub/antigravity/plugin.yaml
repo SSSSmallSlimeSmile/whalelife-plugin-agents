@@ -4,3 +4,4 @@ description: 查看 Antigravity 后端状态并派发任务。
 version: 0.5.1
 apiVersion: "1.0.0"
 depends: [web, tools]
+hibernation: true

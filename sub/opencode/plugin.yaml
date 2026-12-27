@@ -4,3 +4,4 @@ description: 通过本机或局域网 OpenCode HTTP API 跑任务，支持续会
 version: 0.5.1
 apiVersion: "1.0.0"
 depends: [web, tools]
+hibernation: true
