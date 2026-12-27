@@ -8,12 +8,27 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { marvisAsk, marvisStatus, listConversations, normalizeMarvis as normalize } from "./marvis.ts";
 import type { MarvisConfig as Config } from "./marvis.ts";
+import { writeQuota } from "../../shared/quota.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
 /** 同步等结果的派活（marvis / antigravity）的临时登记：起手写一条，结束删掉。
  *  thinking-space 的「事件组」读这个目录，才知道它们正在处理。 */
 const LIVE = join(DATA, "live");
+/** marvisStatus 带回 wallet 时记一条额度快照，给总览页显示；没有就什么都不写。 */
+function numOrNull(v: any): number | null {
+  const n = Number(v);
+  return v === null || v === undefined || v === "" || !Number.isFinite(n) ? null : n;
+}
+async function noteWallet(r: any) {
+  const w = r?.wallet;
+  if (!w || typeof w !== "object") return;
+  const available = numOrNull(w.available);
+  const total = numOrNull(w.total);
+  const used = numOrNull(w.used);
+  if (available === null && total === null && used === null) return;
+  await writeQuota(DATA, { at: Date.now(), kind: "wallet", available, total, used });
+}
 let liveSeq = 0;
 async function liveBegin(kind: string, title: string): Promise<string> {
   const id = kind + "-" + Date.now() + "-" + ++liveSeq;
@@ -85,7 +100,9 @@ export async function apply(ctx: Context) {
     danger: "safe",
     run: async () => {
       await reload();
-      return JSON.stringify(await marvisStatus(cfg));
+      const r = await marvisStatus(cfg);
+      await noteWallet(r);
+      return JSON.stringify(r);
     },
   });
 
@@ -182,6 +199,7 @@ export async function apply(ctx: Context) {
     let body: any;
     try {
       body = await marvisStatus(cfg);
+      await noteWallet(body);
     } catch (error: any) {
       body = { ok: false, error: error?.message ?? String(error) };
     }

@@ -74,6 +74,19 @@ exe 路径带版本号（26.1117 → 26.1120），写死会烂，所以从 `Get-
 `codex_run` 收 `prompt` / `sandbox` / `cwd` / `resume` / `model`。`resume` 填一条线程 uuid 就能接着那条聊。
 
 
+### 额度 / 积分（总览页）
+
+「无头代理」总览页每张卡片会多一行额度（有来源的才显示）：
+
+| 子插件 | 来源 | 显示 |
+|---|---|---|
+| codex | 每次运行结束后，从其 rollout（`~/.codex/sessions`）里最后一个 `token_count` 事件取 `rate_limits`，写到 `sub/codex/data/quota.json` | `额度 5h 92% · 7d 14% · plus` |
+| marvis | `marvis_status` / 状态接口拿到 `wallet` 时写 `sub/marvis/data/quota.json` | `额度 剩 X / 共 Y` |
+| workbuddy | 读 `buddy-credits` 插件的 `data/history.json` 里最近一条采样（只读，不调它） | `积分 474.57` |
+| antigravity / dsh / opencode | 没有本地可查的额度来源 | 不显示 |
+
+`quota.json` 只是给总览页看的快照，写不上 / 读不到都不影响子插件干活；它不会自己刷新，要等下一次运行或状态查询。
+
 ## DSH
 
 DeepSeek Harness 的 headless CLI（`D:\DSH\DeepSeek Harness.exe` + `--expose-internals <cli.js> --profile headless`）。任务文本走 stdin，输出用 `--json` 事件流；退出码 0 且 `final.reason.kind === "completed"` 才算成功。模型和推理强度默认用 profile 自己那份；设置里填了模型/思考程度会生成一份 `--patch`（`agent-default-model`）传进去。
@@ -149,6 +162,7 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 
 ## 版本
 
+- 0.5.2 — 总览页显示各代理的额度 / 积分（codex 的 rate_limits、marvis 的 wallet、workbuddy 的 buddy-credits）
 - 0.5.1 — 新增「额外可写目录」（workspace-write 下给 `cwd` 之外的目录当可写根）；`marvis_run` / 设置页「任务时间上限」300 → 540 秒（宿主插件调用默认 600 秒就切，故封顶 540）
 - 0.5.x — 新增 `sub/opencode`（OpenCode HTTP API，本机自动发现 / 局域网 `server_url` + 密码，CLI 回退）；WorkBuddy ACP / Marvis 网关支持局域网配置；Windows / Linux / macOS 跨平台支持
 - 0.4.x — 拆成父子插件：父页总览、各子插件「运行 / 设置」两页签与最近几次、新增 `sub/dsh`

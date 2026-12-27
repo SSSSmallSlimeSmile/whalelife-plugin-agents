@@ -28,12 +28,13 @@
  */
 import type { Context } from "whalelife";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, readFile, writeFile, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, open, readFile, writeFile, readdir, rm, stat } from "node:fs/promises";
 import { createWriteStream, existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { IS_MAC, IS_WINDOWS, executableFile, findExecutable, killTree, manualKillHint, procInfo } from "../../shared/platform.ts";
+import { writeQuota } from "../../shared/quota.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
@@ -387,6 +388,54 @@ async function prune(keep: number) {
   }
 }
 
+/** 读这条线程的 rollout（~/.codex/sessions）里最后一个 token_count 的 rate_limits，写进 data/quota.json。
+ *  只是给总览页看的快照：读不到 / 解析不了就什么都不写，绝不影响运行本身。 */
+async function recordQuota(threadId: string) {
+  try {
+    const home = process.env.CODEX_HOME || join(homedir(), ".codex");
+    const root = join(home, "sessions");
+    const names = await readdir(root, { recursive: true });
+    const hit = (names as string[]).find((n) => String(n).endsWith("-" + threadId + ".jsonl"));
+    if (!hit) return;
+    const file = join(root, String(hit));
+    const size = (await stat(file)).size;
+    const take = Math.min(size, 512 * 1024);
+    const buf = Buffer.alloc(take);
+    const fh = await open(file, "r");
+    try {
+      await fh.read(buf, 0, take, size - take);
+    } finally {
+      await fh.close();
+    }
+    let rl: any = null;
+    for (const line of buf.toString("utf8").split("\n")) {
+      if (!line.includes("rate_limits")) continue;
+      try {
+        const j = JSON.parse(line);
+        const r = j?.payload?.rate_limits ?? j?.rate_limits;
+        if (r) rl = r;
+      } catch {
+        /* 半行（rollout 还在写）就跳过 */
+      }
+    }
+    if (!rl) return;
+    const win = (x: any) =>
+      x && typeof x === "object"
+        ? { usedPercent: Number(x.used_percent), windowMinutes: Number(x.window_minutes), resetsAt: Number(x.resets_at) }
+        : null;
+    await writeQuota(DATA, {
+      at: Date.now(),
+      kind: "rate_limits",
+      plan: typeof rl.plan_type === "string" ? rl.plan_type : null,
+      primary: win(rl.primary),
+      secondary: win(rl.secondary),
+      credits: rl.credits ? { hasCredits: !!rl.credits.has_credits, unlimited: !!rl.credits.unlimited, balance: rl.credits.balance ?? null } : null,
+    });
+  } catch {
+    /* 展示件，失败就算 */
+  }
+}
+
 export async function apply(ctx: Context) {
   let cfg: Config = normalize(null);
   const reload = async () => {
@@ -489,6 +538,7 @@ export async function apply(ctx: Context) {
       }
       if (!meta.stderr_tail) meta.stderr_tail = (await tailFile(errFile, 5)).slice(0, 400);
       try { await writeMeta(dir, meta); } catch { /* 写不上也不能抛 */ }
+      if (meta.thread_id) void recordQuota(meta.thread_id);
       alive.delete(id);
       ctx.logger.info(`无头 Codex：${id} ${spawnError ? "起不来" : "结束"} exit=${code}`);
       try { await prune(cfg.keep_runs); } catch { /* 裁剪失败不影响 */ }

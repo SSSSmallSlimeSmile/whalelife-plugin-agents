@@ -13,6 +13,7 @@ import type { Context } from "whalelife";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { formatQuota, readQuota } from "./shared/quota.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SUB = join(HERE, "sub");
@@ -34,18 +35,35 @@ type Kid = {
   description: string;
   version: string;
   last: { at: number; state: string; prompt: string } | null;
+  /** 额度那一行的文字（「额度 5h 92% · 7d 14% · plus」/「积分 474.57」）；没有来源就是 null。 */
+  quota: string | null;
 };
 
-function parseYaml(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of text.split(/\r?\n/)) {
-    const m = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
-    if (!m) continue;
-    let v = m[2].trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-    out[m[1]] = v;
+/** workbuddy 的积分在 buddy-credits 插件那里（它每查到一次余额就往 history.json 追一条采样）。
+ *  只读那两份文件；没装 / 没采过就回 null。 */
+async function buddyCredits(): Promise<string | null> {
+  try {
+    const root = join(HERE, "..", "buddy-credits", "data");
+    const cfg = JSON.parse(await readFile(join(root, "config.json"), "utf8"));
+    const id = Array.isArray(cfg?.accounts) && cfg.accounts[0]?.id ? String(cfg.accounts[0].id) : "";
+    const hist = JSON.parse(await readFile(join(root, "history.json"), "utf8"));
+    const arr: any[] = (id && Array.isArray(hist?.[id]) ? hist[id] : Object.values(hist ?? {}).find((x: any) => Array.isArray(x)) as any[]) ?? [];
+    const last = arr.length ? arr[arr.length - 1] : null;
+    if (!last || typeof last.total !== "number") return null;
+    return `积分 ${last.total}`;
+  } catch {
+    return null;
   }
-  return out;
+}
+
+async function quotaOf(dir: string, folder: string): Promise<string | null> {
+  const own = formatQuota(await readQuota(join(dir, "data")));
+  if (own) return own;
+  if (folder === "workbuddy") {
+    const shared = await buddyCredits();
+    if (shared) return shared;
+  }
+  return null;
 }
 
 async function readChild(dir: string, folder: string): Promise<Kid | null> {
@@ -58,10 +76,23 @@ async function readChild(dir: string, folder: string): Promise<Kid | null> {
       description: y.description || "",
       version: y.version || "",
       last: await latestRun(dir),
+      quota: await quotaOf(dir, folder),
     };
   } catch {
     return null;
   }
+}
+
+function parseYaml(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
+    if (!m) continue;
+    let v = m[2].trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
 }
 
 /** 最近一次运行。两种记法都认：runs/<id>/meta.json（codex）与 runs/<id>.json（其余）。 */
@@ -140,6 +171,7 @@ export async function apply(ctx: Context) {
               ? `最近一次：${clock(k.last.at)} · ${esc(k.last.state)}${k.last.prompt ? ` · 「${esc(k.last.prompt.slice(0, 48))}」` : ""}`
               : "还没有跑过。"
           }</p>` +
+          (k.quota ? `<p class="kid-quota">${esc(k.quota)}</p>` : "") +
           `</div></div>`
         );
       };
@@ -163,6 +195,7 @@ export async function apply(ctx: Context) {
 .kid-desc{margin:4px 0 0;font-size:13px}
 .kid-tools{margin:4px 0 0;font-size:12px;opacity:.6;font-family:ui-monospace,Consolas,monospace}
 .kid-last{margin:4px 0 0;font-size:12px;opacity:.72}
+.kid-quota{margin:4px 0 0;font-size:12px;font-weight:600;color:#2d9d78}
 
 /* ——— 统一排版（无头代理一家子） ——— */
 .panel-body .hint{display:block}
