@@ -469,35 +469,67 @@ export async function apply(ctx: Context) {
   };
   /** 还活着的运行：这任 worker 没有它的 proc 句柄，盯着 pid，等它自己退了再补收尾。
    *  盯梢用的 setInterval 会让 idleCheck 判 busy —— 就是「等它结束才睡」。 */
+  /** pid 被别人复用了：创建时间和这次运行的开工时间对不上。 */
+  const reusedPid = (meta: Run, info: { created: number }) =>
+    !!(info.created && meta.started && Math.abs(info.created - meta.started) > 120000);
+  /** 还活着的运行：这任 worker 没有它的 proc 句柄，盯着 pid，等它自己退了再补收尾。
+   *  盯梢用的 setInterval 会让 idleCheck 判 busy —— 就是「等它结束才睡」。 */
+  const watching = new Set<string>();
   const watchRun = (meta: Run) => {
+    if (watching.has(meta.id)) return;
+    watching.add(meta.id);
+    let ticks = 0;
+    const stopWatch = () => { clearInterval(timer); watching.delete(meta.id); };
     const timer = setInterval(() => {
-      if (meta.pid && isAlive(meta.pid)) return;
-      clearInterval(timer);
+      ticks += 1;
+      if (meta.pid && isAlive(meta.pid)) {
+        // 每 2 秒只看 pid 在不在；每 30 秒核一次身份（Windows 上 procInfo 要起一次 PowerShell，别每 tick 都查）。
+        // pid 被别的进程复用了 —— 原进程早没了，照旧收尾；不然这个定时器永远挂着，插件再也睡不了。
+        if (ticks % 15 !== 0) return;
+        const info = procInfo(meta.pid);
+        if (!info.known) return;
+        if (info.alive && !reusedPid(meta, info)) return;
+        stopWatch();
+        void finishRun(meta).catch(() => { /* 下一次巡检还会碰到 */ });
+        return;
+      }
+      stopWatch();
       void finishRun(meta).catch(() => { /* 下一次巡检还会碰到 */ });
     }, 2000);
-    ctx.signal.addEventListener("abort", () => clearInterval(timer), { once: true });
+    ctx.signal.addEventListener("abort", () => stopWatch(), { once: true });
   };
+  let reconciling = false;
+  let reconcileRetry = 0;
   const reconcile = async () => {
-    let names: string[] = [];
-    try { names = await readdir(RUNS); } catch { return; }
-    for (const n of names) {
-      if (alive.has(n)) continue;
-      const meta = await readMeta(join(RUNS, n));
-      if (!meta || meta.ended || meta.killed) continue;
-      if (meta.pid) {
-        const info = procInfo(meta.pid);
-        if (!info.known) continue;               // 查不上：不动，下次再说
-        if (info.alive) {
-          // pid 还在：创建时间跟这次运行的开工时间对不上，多半是复用的 pid
-          if (info.created && meta.started && Math.abs(info.created - meta.started) > 120000) {
-            await finishRun(meta).catch(() => { /* 上面那条记不上就算了 */ });
-            continue;
+    if (reconciling) return;
+    reconciling = true;
+    let unknown = 0;
+    try {
+      let names: string[] = [];
+      try { names = await readdir(RUNS); } catch { return; }
+      for (const n of names) {
+        try {
+          if (alive.has(n)) continue;
+          const meta = await readMeta(join(RUNS, n));
+          if (!meta || meta.ended || meta.killed) continue;
+          if (meta.pid) {
+            const info = procInfo(meta.pid);
+            if (!info.known) { unknown += 1; continue; }   // 查不上：不动，过 30 秒再查一次
+            if (info.alive && !reusedPid(meta, info)) { watchRun(meta); continue; }
+            // pid 不在、或创建时间对不上（复用的 pid）→ 补记收尾
           }
-          watchRun(meta);
-          continue;
-        }
+          await finishRun(meta).catch(() => { /* 单条失败不连累别的 */ });
+        } catch { /* 单条失败不连累别的 */ }
       }
-      await finishRun(meta).catch(() => { /* 单条失败不连累别的 */ });
+    } finally {
+      reconciling = false;
+    }
+    // procInfo 没查成（多半是 PowerShell 忙/超时）：30 秒后再查，最多 5 次；unref 的定时器不挡休眠
+    if (unknown > 0 && reconcileRetry < 5) {
+      reconcileRetry += 1;
+      setTimeout(() => void reconcile(), 30000).unref();
+    } else if (unknown === 0) {
+      reconcileRetry = 0;
     }
   };
   void reconcile();
