@@ -33,7 +33,7 @@ import { createWriteStream, existsSync, readdirSync, readFileSync } from "node:f
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { IS_MAC, IS_WINDOWS, executableFile, findExecutable, killTree, manualKillHint, procInfo } from "../../shared/platform.ts";
+import { IS_MAC, IS_WINDOWS, executableFile, findExecutable, isAlive, killTree, manualKillHint, procInfo } from "../../shared/platform.ts";
 import { writeQuota } from "../../shared/quota.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -266,6 +266,7 @@ type Run = {
   pid?: number;
   killed?: boolean;
   stderr_tail?: string;
+  reconciled?: boolean;
 };
 
 const alive = new Map<string, { proc: any; meta: Run }>();
@@ -448,6 +449,59 @@ export async function apply(ctx: Context) {
   await reload();
   await mkdir(RUNS, { recursive: true });
 
+  /** 上一任 worker 睡着 / 重载前没来得及收尾的运行：醒来时从磁盘补齐（写 ended、读 thread_id、记额度）。
+   *  只读文件、只看 pid 在不在 —— 不发任何停止信号（认不出归属的 pid 绝不碰，同 #90）。 */
+  const finishRun = async (meta: Run) => {
+    const dir = join(RUNS, meta.id);
+    try {
+      const events = await readFile(join(dir, "events.jsonl"), "utf8");
+      const m = events.match(/"thread_id":"([0-9a-f-]{36})"/);
+      if (m && !meta.thread_id) meta.thread_id = m[1];
+    } catch { /* 没有就没有 */ }
+    if (!meta.stderr_tail) meta.stderr_tail = (await tailFile(join(dir, "stderr.log"), 5)).slice(0, 400);
+    meta.ended = Date.now();
+    meta.reconciled = true;
+    meta.exit = null;
+    try { await writeMeta(dir, meta); } catch { /* 写不上也不能抛 */ }
+    if (meta.thread_id) void recordQuota(meta.thread_id);
+    ctx.logger.info(`无头 Codex：${meta.id} 醒来后补记收尾（pid ${meta.pid ?? "?"} 已不在）`);
+    try { await prune(cfg.keep_runs); } catch { /* 裁剪失败不影响 */ }
+  };
+  /** 还活着的运行：这任 worker 没有它的 proc 句柄，盯着 pid，等它自己退了再补收尾。
+   *  盯梢用的 setInterval 会让 idleCheck 判 busy —— 就是「等它结束才睡」。 */
+  const watchRun = (meta: Run) => {
+    const timer = setInterval(() => {
+      if (meta.pid && isAlive(meta.pid)) return;
+      clearInterval(timer);
+      void finishRun(meta).catch(() => { /* 下一次巡检还会碰到 */ });
+    }, 2000);
+    ctx.signal.addEventListener("abort", () => clearInterval(timer), { once: true });
+  };
+  const reconcile = async () => {
+    let names: string[] = [];
+    try { names = await readdir(RUNS); } catch { return; }
+    for (const n of names) {
+      if (alive.has(n)) continue;
+      const meta = await readMeta(join(RUNS, n));
+      if (!meta || meta.ended || meta.killed) continue;
+      if (meta.pid) {
+        const info = procInfo(meta.pid);
+        if (!info.known) continue;               // 查不上：不动，下次再说
+        if (info.alive) {
+          // pid 还在：创建时间跟这次运行的开工时间对不上，多半是复用的 pid
+          if (info.created && meta.started && Math.abs(info.created - meta.started) > 120000) {
+            await finishRun(meta).catch(() => { /* 上面那条记不上就算了 */ });
+            continue;
+          }
+          watchRun(meta);
+          continue;
+        }
+      }
+      await finishRun(meta).catch(() => { /* 单条失败不连累别的 */ });
+    }
+  };
+  void reconcile();
+
   /** 起一次。立刻返回，不等它跑完 —— 一次生成几十秒到几分钟，等就是超时。 */
   const start = async (opts: {
     prompt: string;
@@ -548,7 +602,9 @@ export async function apply(ctx: Context) {
 
     alive.set(id, { proc, meta: meta });
     ctx.logger.info(`无头 Codex：${id} 起 pid=${proc.pid} sandbox=${sandbox} cwd=${work}`);
-    if (proc.pid) try { proc.unref(); } catch {}
+    // 不 unref：子进程的 ProcessWrap 留着，休眠巡检的 idleCheck 就会判 busy ——
+    // 跑的中途不会被睡掉（睡会杀掉 worker，close 没人听，收尾就丢了）。子进程是 detached 的，
+    // worker 停了它也不跟着没。
     return { ok: true, run: meta };
   };
 
@@ -569,7 +625,7 @@ export async function apply(ctx: Context) {
       state: living || pidAlive
         ? (over ? "超时（可用 codex_stop 停）" : "在跑")
         : meta.killed ? "已停"
-        : meta.ended ? (meta.exit === 0 ? "完成" : `失败 exit=${meta.exit}`)
+        : meta.ended ? (meta.reconciled ? "已结束（醒来后补记）" : meta.exit === 0 ? "完成" : `失败 exit=${meta.exit}`)
         : "已中断（进程没了）",
       thread_id: meta.thread_id ?? (() => {
         const m = events.match(/"thread_id":"([0-9a-f-]{36})"/);
