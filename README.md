@@ -91,7 +91,7 @@ exe 路径带版本号（26.1117 → 26.1120），写死会烂，所以从 `Get-
 
 | 子插件 | 来源 | 显示 |
 |---|---|---|
-| codex | 每次运行结束后，从其 rollout（`~/.codex/sessions`）里最后一个 `token_count` 事件取 `rate_limits`，写到 `sub/codex/data/quota.json` | `额度 5h 92% · 7d 14% · plus` |
+| codex | 每次运行结束后，从其 rollout（`~/.codex/sessions`）里最后一个 `token_count` 事件取 `rate_limits`，写到 `sub/codex/data/quota.json` | `额度 5h 剩 82% · 7d 剩 86% · plus`（显示剩余，不是已用） |
 | marvis | `agents_status`（或页面状态接口）拿到 `wallet` 时写 `sub/marvis/data/quota.json` | `额度 剩 X / 共 Y` |
 | workbuddy | 读 `buddy-credits` 插件的 `data/history.json` 里最近一条采样（只读，不调它） | `积分 474.57` |
 | antigravity / dsh / opencode | 没有本地可查的额度来源 | 不显示 |
@@ -173,6 +173,7 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 
 ## 版本
 
+- 0.6.5 — codex 额度那一行改成显示**剩余**（`额度 5h 剩 82% · 7d 剩 86% · plus`），原来显示的是已用百分比，反着看不直观；只动 `shared/quota.ts` 的 `rate_limits` 分支与文档示例，其余五家不受影响
 - 0.6.4 — 六个 `xxx_status` 合并成一个 `agents_status`（父插件注册：省 `agent` 给六家摘要，给 `agent` 返回那一家详细，内部懒加载各家模块）；各家的状态细节挪到自己的 `POST /plugins/agents/<name>/status`；十二条工具描述压缩。
 - 0.6.3 — 六个 `xxx_ack` 合并成一个 `agents_ack`（父插件注册，`{"agent":"codex|dsh|…","id":"…"}`，省 agent 就六家一起、省 id 就把待验收全标掉）；各子插件不再各占一个工具位，页面按钮仍走各自的 HTTP 端点
 - 0.6.0 — 派出即记账：六个子插件共用 `shared/jobs.ts`（`running` / `finished` / `acked`，落盘在各自 `data/jobs/`），`xxx_run` 回执带 `job_id`、`xxx_status` 带 `in_flight`、新增 `xxx_ack` 与页面「在跑 / 未验收」块（超时没回来的标 `stale`）；收尾唤醒统一走 `shared/notify.ts`（codex 成功发 `codex`、失败发 `codex-fail`）；各子插件 README 补这一节，与「自我唤醒」互相推荐

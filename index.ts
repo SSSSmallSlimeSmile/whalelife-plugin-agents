@@ -36,7 +36,7 @@ type Kid = {
   description: string;
   version: string;
   last: { at: number; state: string; prompt: string } | null;
-  /** 额度那一行的文字（「额度 5h 92% · 7d 14% · plus」/「积分 474.57」）；没有来源就是 null。 */
+  /** 额度那一行的文字（「额度 5h 剩 82% · 7d 剩 86% · plus」/「积分 474.57」）；没有来源就是 null。 */
   quota: string | null;
 };
 
@@ -189,9 +189,17 @@ async function deepStatus(name: string): Promise<any> {
       }
       case "workbuddy": {
         const m: any = await import("./sub/workbuddy/workbuddy.ts");
+        // workbuddyAcpReady 在 workbuddy-acp.ts 里，不在 workbuddy.ts；原来从 m 上取，必是 undefined。
+        const a: any = await import("./sub/workbuddy/workbuddy-acp.ts");
         const cfg = await subConfig(name, m.normalizeWorkBuddy);
         const st: any = await m.workbuddyStatus(cfg);
-        return { ...st, acp: await m.workbuddyAcpReady(cfg), in_flight: jobs, last };
+        let acp: any = null;
+        try {
+          acp = await a.workbuddyAcpReady(cfg);
+        } catch (e: any) {
+          acp = { ok: false, error: e?.message ?? String(e) };
+        }
+        return { ...st, acp, in_flight: jobs, last };
       }
       case "codex":
         // 可执行文件路径、在跑进程都在 codex 自己的闭包里，这里只给台账和最近一次；

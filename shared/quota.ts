@@ -68,7 +68,7 @@ export function formatQuota(q: Quota | null): string | null {
   if (!q) return null;
   if (q.kind === "rate_limits") {
     const w = (x: RateLimitWindow | null | undefined, name: string) =>
-      x && typeof x.usedPercent === "number" ? `${name} ${Math.round(x.usedPercent)}%` : "";
+      x && typeof x.usedPercent === "number" ? `${name} 剩 ${Math.round(100 - x.usedPercent)}%` : "";
     const parts = [w(q.primary, "5h"), w(q.secondary, "7d")].filter(Boolean);
     if (!parts.length) return null;
     const plan = q.plan ? ` · ${q.plan}` : "";
