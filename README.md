@@ -171,11 +171,26 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 
 **一处得说清**：它跑完 notify 会叫我一轮，但结论要自己用 `codex_tail` 读、自己复核一遍测试，不当成「已验证」。它改出来的东西也可能落在它自己的沙箱里，那本机拿不到——要产物就得明确要求落本机路径。
 
+## 醒来后补记（reload / 休眠留下的孤儿）
+
+插件 worker 被 reload 或闲置休眠时，正在等的那次调用会断在半路 —— 外部进程可能还在跑，但它收尾时没人接手，台账里那条就永远停在 `running`。
+
+现在五家（dsh / marvis / antigravity / opencode / workbuddy）启动时都会扫一遍 `data/jobs` 里 `running` 的条目（`shared/reconcile.ts`）：
+
+- 已经过了「派出时间 + 它自己的 `timeout_seconds` + 30 秒」还没收尾的 → 补记成 `finished`，`ok:false`，`reconciled:true`，error 里写明是醒来后补记、真结果去哪核对；
+- 还没到点的 → 排一个到点的复查（`unref`，不挡休眠），到点还 `running` 就补记；
+- 只读台账、只写台账，**绝不去碰进程**（pid 认错会误杀，同 #90 的教训）。
+
+页面上这类条目会多一个「补记」标记，跟真正的失败区分开；`in_flight` 里也带 `reconciled`。补记不是结论 —— 看到它就等于「这条得我自己去 runs/ 或它自己的会话记录里核对」。
+
+codex 另有自己的一套：它记 pid，醒来时比对进程创建时间，判定「已结束但没记上」就补收尾（`reconciled`）。
+
 ## 版本
 
 - 0.6.5 — codex 额度那一行改成显示**剩余**（`额度 5h 剩 82% · 7d 剩 86% · plus`），原来显示的是已用百分比，反着看不直观；只动 `shared/quota.ts` 的 `rate_limits` 分支与文档示例，其余五家不受影响
 - 0.6.4 — 六个 `xxx_status` 合并成一个 `agents_status`（父插件注册：省 `agent` 给六家摘要，给 `agent` 返回那一家详细，内部懒加载各家模块）；各家的状态细节挪到自己的 `POST /plugins/agents/<name>/status`；十二条工具描述压缩。
 - 0.6.3 — 六个 `xxx_ack` 合并成一个 `agents_ack`（父插件注册，`{"agent":"codex|dsh|…","id":"…"}`，省 agent 就六家一起、省 id 就把待验收全标掉）；各子插件不再各占一个工具位，页面按钮仍走各自的 HTTP 端点
+- 0.6.6 — 醒来后补记：`shared/reconcile.ts`，五家启动时把 reload / 休眠留下的孤儿 `running` 按时限补记成 `finished`（`reconciled:true`，页面标「补记」），只动台账不碰进程；顺手修 dsh 的 `ledger.begin` 参数错位（cwd / timeout 之前根本没记进去）和 antigravity 结果类型缺 `timedOut`
 - 0.6.0 — 派出即记账：六个子插件共用 `shared/jobs.ts`（`running` / `finished` / `acked`，落盘在各自 `data/jobs/`），`xxx_run` 回执带 `job_id`、`xxx_status` 带 `in_flight`、新增 `xxx_ack` 与页面「在跑 / 未验收」块（超时没回来的标 `stale`）；收尾唤醒统一走 `shared/notify.ts`（codex 成功发 `codex`、失败发 `codex-fail`）；各子插件 README 补这一节，与「自我唤醒」互相推荐
 - 0.5.2 — 总览页显示各代理的额度 / 积分（codex 的 rate_limits、marvis 的 wallet、workbuddy 的 buddy-credits）
 - 0.5.1 — 新增「额外可写目录」（workspace-write 下给 `cwd` 之外的目录当可写根）；`marvis_run` / 设置页「任务时间上限」300 → 540 秒（宿主插件调用默认 600 秒就切，故封顶 540）

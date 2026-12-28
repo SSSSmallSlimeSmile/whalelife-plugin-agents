@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dshRun, dshStatus, normalizeDsh, writeDshPatch } from "./dsh.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { reconcileJobs } from "../../shared/reconcile.ts";
 import { refreshDshQuota } from "./quota.ts";
 import type { DshConfig as Config, DshPermission } from "./dsh.ts";
 
@@ -83,6 +84,8 @@ export async function apply(ctx: Context) {
     }
   };
   await reload();
+  // 上一任 worker 没来得及收尾的 running：醒来按时限补记（只写台账，不碰进程）。
+  reconcileJobs({ ledger, label: "无头 DSH", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds });
   await mkdir(WORK, { recursive: true });
 
   const doRun = async (prompt: string, opts: any) => {
@@ -96,7 +99,7 @@ export async function apply(ctx: Context) {
       const t = Number(opts?.timeout_seconds);
       const timeoutSeconds = t > 0 ? Math.min(3600, Math.floor(t)) : cfg.timeout_seconds;
       // 派出即记账：这一条一直挂到验收为止，中途 reload / 掉通知都不丢。
-      await ledger.begin(jobId, prompt, cwd, timeoutSeconds);
+      await ledger.begin(jobId, prompt, { cwd, timeout_seconds: timeoutSeconds });
       const r = await dshRun(cfg, {
         task: prompt,
         cwd,
@@ -423,7 +426,7 @@ async function dsJobs(){
     const list=j.in_flight||[];
     if(!list.length){box.textContent="没有在跑的，也没有待验收的。";return;}
     box.innerHTML=list.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+({running:"在跑",finished:"待验收"}[x.state]||x.state)
-      +(x.stale?' · <span style="color:#c00">可能挂了</span>':"")+(x.state==="finished"&&x.ok===false?' · <span style="color:#c00">失败</span>':"")
+      +(x.stale?' · <span style="color:#c00">可能挂了</span>':"")+(x.state==="finished"&&x.ok===false?' · <span style="color:#c00">失败</span>':"")+(x.reconciled?' · <span style="color:#a60">补记</span>':"")
       +(x.seconds!=null?' · '+x.seconds+' 秒':"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'
       +(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,200))+'</div>':"")
       +(x.state==="finished"?' <button type="button" class="dsack" data-id="'+esc(x.id)+'">标已验收</button>':"")+'</div>').join("");

@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { antigravityAsk, antigravityStatus, normalizeAntigravity as normalize } from "./antigravity.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { reconcileJobs } from "../../shared/reconcile.ts";
 import { recordAntigravityQuota } from "./quota.ts";
 import type { AntigravityConfig as Config } from "./antigravity.ts";
 
@@ -81,6 +82,8 @@ export async function apply(ctx: Context) {
     }
   };
   await reload();
+  // 上一任 worker 没来得及收尾的 running：醒来按时限补记（只写台账，不碰进程）。
+  reconcileJobs({ ledger, label: "无头 Antigravity", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds });
 
   async function ask(prompt: string, args: any) {
     const use: Config = { ...cfg };
@@ -372,7 +375,7 @@ async function agJobs(){
     const list=j.in_flight||[];
     if(!list.length){box.textContent="没有在跑的，也没有待验收的。";return;}
     box.innerHTML=list.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+({running:"在跑",finished:"待验收"}[x.state]||x.state)
-      +(x.stale?' · <span style="color:#c00">可能挂了</span>':"")+(x.state==="finished"&&x.ok===false?' · <span style="color:#c00">失败</span>':"")
+      +(x.stale?' · <span style="color:#c00">可能挂了</span>':"")+(x.state==="finished"&&x.ok===false?' · <span style="color:#c00">失败</span>':"")+(x.reconciled?' · <span style="color:#a60">补记</span>':"")
       +(x.seconds!=null?' · '+x.seconds+' 秒':"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'
       +(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,200))+'</div>':"")
       +(x.state==="finished"?' <button type="button" class="agack" data-id="'+esc(x.id)+'">标已验收</button>':"")+'</div>').join("");

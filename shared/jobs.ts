@@ -138,6 +138,8 @@ export function makeJobs(dir: string, keep = DEFAULT_KEEP): JobsBoard {
       session_id: j.session_id,
       conversation_id: j.conversation_id,
       error: j.error,
+      /** 醒来后补记的那条（不是真跑完的结果，只是把挂住的 running 收下来） */
+      reconciled: j.reconciled ? true : undefined,
       /** running 且超过派它时给的时限还没结束：大概进程没了、通知也丢了 */
       stale: j.state === "running" && elapsed > (Number(j.timeout_seconds) || 600) + 30,
       /** finished 但很久没验收：提醒该 ack 了 */

@@ -341,6 +341,8 @@ export type AntigravityResult = {
   seconds?: number;
   steps?: number;
   version?: string;
+  /** 等满时限没等到文本：不是出错，是还没说完，去它自己的会话里核对 */
+  timedOut?: boolean;
   error?: string;
 };
 

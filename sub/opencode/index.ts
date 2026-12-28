@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { normalizeOpenCode as normalize, opencodeCatalog, opencodeRun, opencodeStatus } from "./opencode.ts";
 import type { OpenCodeConfig as Config } from "./opencode.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { reconcileJobs } from "../../shared/reconcile.ts";
 import { refreshOpenCodeQuota } from "./quota.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -79,6 +80,8 @@ export async function apply(ctx: Context) {
     }
   };
   await reload();
+  // 上一任 worker 没来得及收尾的 running：醒来按时限补记（只写台账，不碰进程）。
+  reconcileJobs({ ledger, label: "无头 OpenCode", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds });
   await mkdir(WORK, { recursive: true });
 
   const doRun = async (prompt: string, opts: any) => {
@@ -455,7 +458,7 @@ async function ocJobs(){
     box.innerHTML=list.map(function(x){
       const tag=x.state==="running"?(x.stale?"在跑（超时没回来，去 runs 里核对）":"在跑"):"待验收";
       return '<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+esc(tag)+' · '+x.seconds+' 秒'
-        +(x.ok===true?" · 成功":x.ok===false?" · 失败":"")
+        +(x.ok===true?" · 成功":x.ok===false?" · 失败":"")+(x.reconciled?" · 补记":"")
         +(x.error?'<div style="color:#c00">'+esc(String(x.error).slice(0,200))+'</div>':"")
         +'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,100))+'</div>'
         +(x.state==="finished"?' <button type="button" class="ocack" data-id="'+esc(x.id)+'">标已验收</button>':"")
