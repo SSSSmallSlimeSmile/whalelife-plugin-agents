@@ -3,6 +3,7 @@ name: 无头代理
 description: 集中管理 Codex、DSH、Marvis、Antigravity、WorkBuddy 和 OpenCode 子插件（Windows / Linux / macOS）。
 version: 0.6.8
 apiVersion: "1.0.0"
+depends: [web, tools]
 sub: [codex, dsh, marvis, antigravity, workbuddy, opencode]
 console:
   groupChildren: true
