@@ -33,7 +33,7 @@ Marvis 自己搭的「任务收尾提醒」——每处理完 WhaleLife 派来�
 - 触发：Marvis 的常驻技能 `whalelife-wake-notify`（`always_on: true`），每轮进入它的上下文，
   规定「WhaleLife 派来的任务收尾时跑一次脚本」。**Marvis 没有 codex 那种进程级 notify 钩子**，
   这是语义触发：某轮回复被中断或它误判成普通问答，就不会发——所以心跳兜底还是要留着。
-- 脚本：`C:\Users\SmallSlimeSmile\AppData\Roaming\Tencent\Marvis\User\<openid>\hooks\whalelife-wake\wake-notify.ps1`
+- 脚本：`%APPDATA%\Tencent\Marvis\User\<openid>\hooks\whalelife-wake\wake-notify.ps1`
   （同目录 `wake-notify.json` 管 base/password/source/profile/enabled；`notify-trace.log` 留痕；
   `DISABLED.flag` 一建就关）。
 - 请求形状：先 `POST {base}/api/login` 拿 cookie，再

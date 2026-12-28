@@ -1261,7 +1261,7 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     <input id="cwd" type="text" value="${esc(cfg.default_cwd)}" placeholder="留空用 data/work">
     <p class="hint">别指到有 AGENTS.md 的仓库根上——Codex 会往上找到它，把整份内容当指令读进去。</p>
     <label for="wroots">额外可写目录（分号分隔）</label>
-    <input id="wroots" type="text" value="${esc(cfg.writable_roots)}" placeholder="例如 K:\WhaleLife\whalelife\work；留空 = 只写工作目录">
+    <input id="wroots" type="text" value="${esc(cfg.writable_roots)}" placeholder="例如 <宿主目录>\work；留空 = 只写工作目录">
     <p class="hint">只在 workspace-write 下生效。cwd 保持不变（仍是上面那个，不会引来 AGENTS.md），另外把这几棵目录交给沙箱当可写根。</p>
     <label for="model">默认模型</label>
     ${catalog.length

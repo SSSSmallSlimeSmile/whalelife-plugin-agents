@@ -218,6 +218,7 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 codex 另有自己的一套：它记 pid，醒来时比对进程创建时间，判定「已结束但没记上」就补收尾（`reconciled`）。
 
 ## 版本
+- 0.6.8 — 只重打包，代码无改动：前面几版改的是仓库里的 README（「三分钟上手」「几个词先说清」、版本列表顺序、去掉本机私有路径），但那些改动没进 0.6.7 的包，装包的人看到的是旧说明。这一版把它们打进包里
 - 0.6.7 — 失败路径：收尾与叫醒拆成 `shared/finish.ts` 的 `settle()`，六家统一「记台账 + 按需发唤醒」，并把发没发出去记进台账（`notified: sent / sent-unaccepted / failed / agent-side / off / skipped`）。规则：codex / opencode / workbuddy 成功失败都发；dsh / marvis / antigravity 成功交给它们自己的收尾钩子，插件只补**失败和超时**这一半（那一路它们发不出来）。补记（`reconciled`）现在也会叫一声（`source=<agent>-stale`），不再只能靠人发现。`wakeNotify` 收到但没投递（分页关着）单独记 `sent-unaccepted` 并告警
 - 0.6.6 — 醒来后补记：`shared/reconcile.ts`，五家启动时把 reload / 休眠留下的孤儿 `running` 按时限补记成 `finished`（`reconciled:true`，页面标「补记」），只动台账不碰进程；顺手修 dsh 的 `ledger.begin` 参数错位（cwd / timeout 之前根本没记进去）和 antigravity 结果类型缺 `timedOut`
 - 0.6.5 — codex 额度那一行改成显示**剩余**（`额度 5h 剩 82% · 7d 剩 86% · plus`），原来显示的是已用百分比，反着看不直观；只动 `shared/quota.ts` 的 `rate_limits` 分支与文档示例，其余五家不受影响
