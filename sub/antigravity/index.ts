@@ -110,22 +110,9 @@ export async function apply(ctx: Context) {
   }
 
   ctx.tools.register({
-    name: "antigravity_status",
-    description:
-      "看 Antigravity（Google 那个 IDE）的后端在不在：daemon 端口、版本、会话数。不派活，只查看。",
-    schema: { type: "object", properties: {} },
-    danger: "safe",
-    run: async () => {
-      await reload();
-      void recordAntigravityQuota(DATA);
-      return JSON.stringify({ ...(await antigravityStatus(cfg)), in_flight: await ledger.inFlight() });
-    },
-  });
-
-  ctx.tools.register({
     name: "antigravity_run",
     description:
-      "让 Antigravity 里的 Gemini 干一件活，同步等它说完。它在那个 IDE 的上下文里跑，擅长读代码、出方案、做审美判断。跟 codex_run 不同：这个是等结果回来。",
+      "让 Antigravity 里的 Gemini 干活，同步等结果。擅长读代码、出方案、做审美判断。",
     schema: {
       type: "object",
       properties: {
@@ -216,7 +203,7 @@ export async function apply(ctx: Context) {
     void recordAntigravityQuota(DATA);
     let body: any;
     try {
-      body = await antigravityStatus(cfg);
+      body = { ...(await antigravityStatus(cfg)), in_flight: await ledger.inFlight() };
     } catch (error: any) {
       body = { ok: false, error: error?.message ?? String(error) };
     }

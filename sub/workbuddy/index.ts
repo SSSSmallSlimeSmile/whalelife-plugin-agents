@@ -101,22 +101,9 @@ export async function apply(ctx: Context) {
   await reload();
 
   ctx.tools.register({
-    name: "workbuddy_status",
-    description:
-      "看无头 WorkBuddy（腾讯 CodeBuddy CLI）的现状：装在哪、版本多少、token 有没有、登录态认不认。只读，不派活。",
-    schema: { type: "object", properties: {}, required: [] },
-    danger: "safe",
-    run: async () => {
-      await reload();
-      const st: any = await workbuddyStatus(cfg);
-      return JSON.stringify({ ...st, acp: await workbuddyAcpReady(cfg), in_flight: await ledger.inFlight() });
-    },
-  });
-
-  ctx.tools.register({
     name: "workbuddy_run",
     description:
-      "让 WorkBuddy（腾讯 CodeBuddy CLI）干一件活，同步等它说完。用自己账号的额度，不占这边的上下文。网关（--serve）在跑时走 ACP 会话，回执带 session_id；传 session_id 可以续聊，省略则新开。",
+      "让 WorkBuddy（腾讯 CodeBuddy CLI）干活，同步等结果。网关在跑时走 ACP，传 session_id 可续聊。",
     schema: {
       type: "object",
       properties: {
@@ -150,6 +137,19 @@ export async function apply(ctx: Context) {
         throw error;
       } finally { await liveEnd(live); }
     },
+  });
+
+  ctx.web.api("/plugins/agents/workbuddy/status", async (_req: any, res: any) => {
+    await reload();
+    let body: any;
+    try {
+      const st: any = await workbuddyStatus(cfg);
+      body = { ...st, acp: await workbuddyAcpReady(cfg), in_flight: await ledger.inFlight() };
+    } catch (error: any) {
+      body = { ok: false, error: error?.message ?? String(error) };
+    }
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
   });
 
   ctx.web.api("/plugins/agents/workbuddy/jobs", async (_req: any, res: any) => {

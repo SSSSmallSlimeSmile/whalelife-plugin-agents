@@ -114,24 +114,9 @@ export async function apply(ctx: Context) {
   };
 
   ctx.tools.register({
-    name: "opencode_status",
-    description:
-      "看无头 OpenCode 的状态：能否连上 OpenCode HTTP 服务（本机自动发现或 LAN server_url）、服务版本与地址、CLI 回退是否可用、默认模型/agent/权限设置，以及最近几次运行记录。不派活，只查看。",
-    schema: { type: "object", properties: {} },
-    danger: "safe",
-    run: async () => {
-      await reload();
-      await refreshOpenCodeQuota(cfg, DATA).catch(() => {}); // 额度只是展示件，失败不吵
-      const st = await opencodeStatus(cfg);
-      const runs = await listRuns(5);
-      return JSON.stringify({ ...st, in_flight: await ledger.inFlight(), recent: runs.map((r) => ({ id: r.id, ok: r.ok, seconds: r.seconds, prompt: r.prompt })) });
-    },
-  });
-
-  ctx.tools.register({
     name: "opencode_run",
     description:
-      "把一件任务交给 OpenCode（本地或局域网 HTTP 服务，支持 Linux/Windows/macOS 的 OpenCode Desktop / opencode serve）跑，同步等结果回来。默认连共享服务，会话在 OpenCode Desktop 里也能看到，用自己的 OpenCode 额度/配置，不占这边上下文。传 session_id 可续聊。",
+      "让 OpenCode 跑一件任务，同步等结果。用自己账号的额度，会话在 OpenCode Desktop 里也看得到。",
     schema: {
       type: "object",
       properties: {
@@ -202,7 +187,13 @@ export async function apply(ctx: Context) {
     let body: any;
     try {
       await refreshOpenCodeQuota(cfg, DATA).catch(() => {}); // 额度只是展示件
-      body = await opencodeStatus(cfg);
+      const st: any = await opencodeStatus(cfg);
+      const runs = await listRuns(5);
+      body = {
+        ...st,
+        in_flight: await ledger.inFlight(),
+        recent: runs.map((r) => ({ id: r.id, ok: r.ok, seconds: r.seconds, prompt: r.prompt })),
+      };
     } catch (error: any) {
       body = { ok: false, error: error?.message ?? String(error) };
     }

@@ -117,32 +117,9 @@ export async function apply(ctx: Context) {
   };
 
   ctx.tools.register({
-    name: "dsh_status",
-    description:
-      "看无头 DSH 的状态：DeepSeek Harness 的 exe 和 headless CLI 找没找到、版本、当前默认权限档/模型/思考程度，以及最近几次运行记录。不派活，只查看。",
-    schema: { type: "object", properties: {} },
-    danger: "safe",
-    run: async () => {
-      await reload();
-      await refreshDshQuota(DATA).catch(() => {}); // 额度只是展示件，失败不吵
-      const st = dshStatus(cfg);
-      const runs = await listRuns(5);
-      const now = Date.now();
-      const jobs = await ledger.list();
-      const inFlight = jobs.filter((j) => j.state !== "acked").map((j) => ledger.view(j, now));
-      return JSON.stringify({
-        ok: st.ok,
-        ...st,
-        in_flight: inFlight,
-        recent: runs.map((r) => ({ id: r.id, ok: r.ok, seconds: r.seconds, prompt: r.prompt })),
-      });
-    },
-  });
-
-  ctx.tools.register({
     name: "dsh_run",
     description:
-      "把一件任务交给 DSH（DeepSeek Harness）的 headless CLI 跑，同步等结果回来。用桌面版保存的 DeepSeek 账号额度，不占这边上下文。传 session_id 可以接着上一次会话继续。",
+      "让 DSH（DeepSeek Harness）跑一件任务，同步等结果。用桌面版 DeepSeek 的额度，不占这边上下文。",
     schema: {
       type: "object",
       properties: {
@@ -215,9 +192,11 @@ export async function apply(ctx: Context) {
       const now = Date.now();
       await refreshDshQuota(DATA).catch(() => {});
       const jobs = await ledger.list();
+      const runs = await listRuns(5);
       body = {
         ...dshStatus(cfg),
         in_flight: jobs.filter((j) => j.state !== "acked").map((j) => ledger.view(j, now)),
+        recent: runs.map((r) => ({ id: r.id, ok: r.ok, seconds: r.seconds, prompt: r.prompt })),
       };
     } catch (error: any) {
       body = { ok: false, error: error?.message ?? String(error) };

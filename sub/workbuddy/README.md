@@ -6,7 +6,7 @@ WhaleLife 的 `agents/workbuddy` 子插件调 WorkBuddy。网关（`--serve`）�
 
 - 命令：`node codebuddy -p "<prompt>" --output-format text`（node 与 CLI 入口按版本目录自动扫，升级能跟上）
 - 环境变量：`CODEBUDDY_FORCE_LITE_WB_BUNDLE=1`、`CODEBUDDY_INTERNET_ENVIRONMENT=internal`、`NO_COLOR=1`
-- 工具：`workbuddy_status`（只读：装在哪、版本、登录态、ACP 网关就绪）/ `workbuddy_run`（同步等它说完；传 `session_id` 就是续聊，省略则新开）
+- 工具：`agents_status`（`agent=workbuddy`，只读：装在哪、版本、登录态、ACP 网关就绪）/ `workbuddy_run`（同步等它说完；传 `session_id` 就是续聊，省略则新开）
 - 登录态：CLI 自己的存储。2026-12-15 走过一次 ACP `authenticate` 之后，`-p` 就不再报 `Authentication required`
 - 备用的两条：设置里手填 token（走 `CODEBUDDY_AUTH_TOKEN`），或读 `~/.workbuddy/whalelife-token.json` 里的 `authToken`
 
@@ -34,7 +34,7 @@ WhaleLife 的 `agents/workbuddy` 子插件调 WorkBuddy。网关（`--serve`）�
 派出去的活不再只是「等结果」：从派出到验收之间，状态记在 `data/jobs/<id>.json`。
 
 - `workbuddy_run` 的回执里多一个 `job_id`（codex 就是 `run_id`），派出即记 `running`
-- `workbuddy_status` 里多一个 `in_flight`：列还没收尾的；`stale: true` 表示超过派它时给的时限还没结束——进程没了、通知也丢了，那一条就在那儿挂着
+- `agents_status`（`agent=workbuddy`）的结果里多一个 `in_flight`：列还没收尾的；`stale: true` 表示超过派它时给的时限还没结束——进程没了、通知也丢了，那一条就在那儿挂着
 - 标已验收用父插件总览的 `agents_ack`：`{"agent":"workbuddy","id":"<job_id>"}`（省 id 就把这家跑完待验收的全标掉）
 - 插件页「运行」页有一块「在跑 / 未验收」，单条能标，底下能全标
 

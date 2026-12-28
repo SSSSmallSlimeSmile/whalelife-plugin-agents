@@ -693,38 +693,8 @@ export async function apply(ctx: Context) {
   };
 
   ctx.tools.register({
-    name: "codex_status",
-    description: "看无头 Codex 的状态：可执行文件找没找到、有哪些任务在跑、最近几次的结果。不带参数就列全部。",
-    schema: {
-      type: "object",
-      properties: { run_id: { type: "string", description: "某一次运行的 id，省略则列最近的" } },
-      required: [],
-    },
-    danger: "safe",
-    run: async (args: any) => {
-      await reload();
-      const found = findExe(cfg);
-      if (args?.run_id) {
-        const meta = await readMeta(join(RUNS, String(args.run_id)));
-        if (!meta) return JSON.stringify({ ok: false, error: `没有这次运行：${args.run_id}` });
-        return JSON.stringify({ ok: true, codex: found ? { path: found.path, from: found.from } : null, run: await describe(meta) });
-      }
-      const runs = await listRuns();
-      const items = await Promise.all(runs.slice(0, 8).map((r) => describe(r)));
-      return JSON.stringify({
-        ok: true,
-        codex: found ? { path: found.path, from: found.from } : null,
-        max_minutes: cfg.max_minutes,
-        running: alive.size,
-        in_flight: await ledger.inFlight(),
-        recent: items,
-      });
-    },
-  });
-
-  ctx.tools.register({
     name: "codex_run",
-    description: "在后台让 Codex 干一件活，立刻返回、不等跑完。有窗口没窗口都行，不模拟键鼠。带上 resume 可接一条已有线程（uuid）。跑完用 codex_status 看结果。",
+    description: "后台让 Codex 干活，立刻返回、不等跑完。resume 可接一条已有线程。跑完用 agents_status(agent=codex) 看。",
     schema: {
       type: "object",
       properties: {
@@ -1018,6 +988,37 @@ export async function apply(ctx: Context) {
       await writeMeta(join(RUNS, id), rec.meta);
       return JSON.stringify({ ok: true, run_id: id, note: "已发停止信号" });
     },
+  });
+
+  ctx.web.api("/plugins/agents/codex/status", async (req: any, res: any) => {
+    await reload();
+    let body: any;
+    try {
+      const found = findExe(cfg);
+      const q = new URL(String(req?.url ?? "/"), "http://127.0.0.1").searchParams;
+      const runId = String(q.get("run_id") ?? "").trim();
+      if (runId) {
+        const meta = await readMeta(join(RUNS, runId));
+        body = meta
+          ? { ok: true, codex: found ? { path: found.path, from: found.from } : null, run: await describe(meta) }
+          : { ok: false, error: `没有这次运行：${runId}` };
+      } else {
+        const runs = await listRuns();
+        const items = await Promise.all(runs.slice(0, 8).map((r) => describe(r)));
+        body = {
+          ok: true,
+          codex: found ? { path: found.path, from: found.from } : null,
+          max_minutes: cfg.max_minutes,
+          running: alive.size,
+          in_flight: await ledger.inFlight(),
+          recent: items,
+        };
+      }
+    } catch (error: any) {
+      body = { ok: false, error: error?.message ?? String(error) };
+    }
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
   });
 
   ctx.web.api("/plugins/agents/codex/jobs", async (_req: any, res: any) => {

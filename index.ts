@@ -4,8 +4,8 @@
  */
 /*! WhaleLife「无头代理」父插件
  *
- * 只是个壳：给 sub/ 下每个无头子插件分组，外加一张总览页。
- * 子插件各自注册页面和工具，这里不转发任何调用，也不读它们的配置。
+ * 壳 + 两个跨家的口：agents_ack（台账标验收）、agents_status（六家状态合一）。
+ * 别的一律不转发，也不改子插件的配置——status 只是懒加载各家的纯函数来读一眼。
  * 总览里的「最近一次」是直接读各子插件 data/runs 得来的——
  * codex 是 runs/<id>/meta.json，其余三个是 runs/<id>.json，两种都认。
  */
@@ -22,12 +22,12 @@ const SUB = join(HERE, "sub");
 const ORDER = ["codex", "dsh", "opencode", "marvis", "antigravity", "workbuddy"];
 /** 卡片上的色块字与工具名（工具名只是展示用，真实注册在各自子插件里）。 */
 const META: Record<string, { icon: string; color: string; tools: string }> = {
-  codex: { icon: "C", color: "#6158d9", tools: "codex_status · codex_run · codex_tail · codex_read · codex_stop" },
-  dsh: { icon: "D", color: "#2b7cd3", tools: "dsh_status · dsh_run" },
-  marvis: { icon: "M", color: "#e08a1e", tools: "marvis_status · marvis_run" },
-  antigravity: { icon: "A", color: "#c0562d", tools: "antigravity_status · antigravity_run" },
-  workbuddy: { icon: "W", color: "#2d9d78", tools: "workbuddy_status · workbuddy_run" },
-  opencode: { icon: "O", color: "#2f3437", tools: "opencode_status · opencode_run" },
+  codex: { icon: "C", color: "#6158d9", tools: "agents_status(agent=codex) · codex_run · codex_tail · codex_read · codex_stop" },
+  dsh: { icon: "D", color: "#2b7cd3", tools: "agents_status(agent=dsh) · dsh_run" },
+  marvis: { icon: "M", color: "#e08a1e", tools: "agents_status(agent=marvis) · marvis_run" },
+  antigravity: { icon: "A", color: "#c0562d", tools: "agents_status(agent=antigravity) · antigravity_run" },
+  workbuddy: { icon: "W", color: "#2d9d78", tools: "agents_status(agent=workbuddy) · workbuddy_run" },
+  opencode: { icon: "O", color: "#2f3437", tools: "agents_status(agent=opencode) · opencode_run" },
 };
 
 type Kid = {
@@ -142,6 +142,69 @@ function clock(t: number): string {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/** 六家深查时的模块入口。codex 例外：它的可执行文件判定在闭包里，只给台账和最近一次。 */
+async function subConfig(name: string, normalize: (raw: any) => any): Promise<any> {
+  try {
+    return normalize(JSON.parse(await readFile(join(SUB, name, "data", "config.json"), "utf8")));
+  } catch {
+    return normalize(null);
+  }
+}
+
+async function inFlightOf(name: string): Promise<any[]> {
+  try {
+    return await makeJobs(join(SUB, name, "data", "jobs")).inFlight();
+  } catch {
+    return [];
+  }
+}
+
+/** 一家一家的深查。模块懒加载：哪家没装好，只坏那一家，别的照常。 */
+async function deepStatus(name: string): Promise<any> {
+  const jobs = await inFlightOf(name);
+  const last = await latestRun(join(SUB, name));
+  try {
+    switch (name) {
+      case "dsh": {
+        const m: any = await import("./sub/dsh/dsh.ts");
+        const q: any = await import("./sub/dsh/quota.ts");
+        await q.refreshDshQuota(join(SUB, name, "data")).catch(() => {});
+        return { ...m.dshStatus(await subConfig(name, m.normalizeDsh)), in_flight: jobs, last };
+      }
+      case "marvis": {
+        const m: any = await import("./sub/marvis/marvis.ts");
+        return { ...(await m.marvisStatus(await subConfig(name, m.normalizeMarvis))), in_flight: jobs, last };
+      }
+      case "antigravity": {
+        const m: any = await import("./sub/antigravity/antigravity.ts");
+        const q: any = await import("./sub/antigravity/quota.ts");
+        void q.recordAntigravityQuota(join(SUB, name, "data"));
+        return { ...(await m.antigravityStatus(await subConfig(name, m.normalizeAntigravity))), in_flight: jobs, last };
+      }
+      case "opencode": {
+        const m: any = await import("./sub/opencode/opencode.ts");
+        const q: any = await import("./sub/opencode/quota.ts");
+        await q.refreshOpenCodeQuota(await subConfig(name, m.normalizeOpenCode), join(SUB, name, "data")).catch(() => {});
+        return { ...(await m.opencodeStatus(await subConfig(name, m.normalizeOpenCode))), in_flight: jobs, last };
+      }
+      case "workbuddy": {
+        const m: any = await import("./sub/workbuddy/workbuddy.ts");
+        const cfg = await subConfig(name, m.normalizeWorkBuddy);
+        const st: any = await m.workbuddyStatus(cfg);
+        return { ...st, acp: await m.workbuddyAcpReady(cfg), in_flight: jobs, last };
+      }
+      case "codex":
+        // 可执行文件路径、在跑进程都在 codex 自己的闭包里，这里只给台账和最近一次；
+        // 要看 exe 和在跑列表，打开 codex 页面（它自己有一份）。
+        return { ok: true, in_flight: jobs, last, note: "可执行文件与在跑进程看 codex 页面。" };
+      default:
+        return { ok: false, error: `不认识 ${name}`, in_flight: jobs, last };
+    }
+  } catch (error: any) {
+    return { ok: false, error: error?.message ?? String(error), in_flight: jobs, last };
+  }
+}
+
 export async function apply(ctx: Context) {
 
   // 六家的派活台账本来每家各注册一个 xxx_ack，光名字就占六条工具位。
@@ -150,7 +213,7 @@ export async function apply(ctx: Context) {
   ctx.tools.register({
     name: "agents_ack",
     description:
-      "把无头代理派活台账里已经验收的活标掉：agent 选 codex / dsh / opencode / marvis / antigravity / workbuddy，省略就六家一起；id 是那条 job_id，省略就把跑完待验收的全标掉。标完对应 xxx_status 的 in_flight 里不再出现它们。",
+      "把派活台账里已验收的活标掉。agent 指定一家（省略＝六家全标），id 指定一条（省略＝该家所有跑完待验收的）。",
     schema: {
       type: "object",
       properties: {
@@ -173,6 +236,40 @@ export async function apply(ctx: Context) {
       }
       const count = Object.values(acked).reduce((n, x) => n + x.length, 0);
       return JSON.stringify({ ok: true, acked, count });
+    },
+  });
+
+  // 六家原本各注册一个 xxx_status，光名字就占六条工具位、描述还长。
+  // 合成一条：不给 agent 就六家一起给摘要，给 agent 就返回那一家完整的。
+  // 细节仍然在人家自己的模块里，这里只是替它开门。
+  ctx.tools.register({
+    name: "agents_status",
+    description:
+      "看无头代理状态：在跑什么、最近一次如何。省略 agent＝六家摘要；给 agent＝那一家详细（装没装、版本、额度、in_flight）。不派活。",
+    schema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", description: "codex / dsh / opencode / marvis / antigravity / workbuddy；省略＝六家摘要" },
+      },
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      const who = String(args?.agent ?? "").trim().toLowerCase();
+      if (who && !ORDER.includes(who)) {
+        return JSON.stringify({ ok: false, error: `不认识 ${who}；可选：${ORDER.join(" / ")}` });
+      }
+      if (who) return JSON.stringify({ ok: true, agent: who, ...(await deepStatus(who)) });
+      const agents: Record<string, any> = {};
+      for (const name of ORDER) {
+        const d = await deepStatus(name);
+        agents[name] = {
+          ok: d.ok !== false,
+          last: d.last ? `${clock(d.last.at)} ${d.last.state}` : "没跑过",
+          in_flight: (d.in_flight ?? []).length,
+          ...(d.ok === false ? { error: d.error } : {}),
+        };
+      }
+      return JSON.stringify({ ok: true, agents });
     },
   });
 
@@ -277,7 +374,7 @@ export async function apply(ctx: Context) {
   <div class="kids">${kids.length ? kids.map(card).join("") : '<p class="hint">sub/ 下没有子插件。</p>'}</div>
 </fieldset>
 <fieldset><legend>怎么用</legend>
-  <p class="howto">派活直接调工具：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code>、<code>opencode_run</code>、<code>marvis_run</code>、<code>antigravity_run</code>、<code>workbuddy_run</code>（同步等结果）。每条工具的名字和参数在各自的设置页和 README 里。</p>
+  <p class="howto">派活：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code> / <code>opencode_run</code> / <code>marvis_run</code> / <code>antigravity_run</code> / <code>workbuddy_run</code>（同步等结果）。查状态只有一条 <code>agents_status</code>：不给 agent 看六家摘要，给 agent 看那一家详细。台账标验收用 <code>agents_ack</code>。</p>
   <p class="howto">要新接一个无头：照 <code>sub/codex</code> 的形状在 <code>sub/</code> 下建一个子插件（<code>plugin.yaml</code> + <code>index.ts</code> + <code>README.md</code>），再把它加到本插件 <code>plugin.yaml</code> 的 <code>sub:</code> 列表里。总览页会自动多出它那一张卡。每个子插件的「接入说明」页签里有整段对齐说明。</p>
 </fieldset>
 </div>

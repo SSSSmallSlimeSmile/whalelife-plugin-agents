@@ -98,23 +98,9 @@ export async function apply(ctx: Context) {
   await reload();
 
   ctx.tools.register({
-    name: "marvis_status",
-    description:
-      "看 Marvis 后端的现状：装在哪、什么版本、它的网关 token 能不能从日志里读到、连不连得上、还剩多少额度。不起会话、不发消息。",
-    schema: { type: "object", properties: {}, required: [] },
-    danger: "safe",
-    run: async () => {
-      await reload();
-      const r = await marvisStatus(cfg);
-      await noteWallet(r);
-      return JSON.stringify({ ...r, in_flight: await ledger.inFlight() });
-    },
-  });
-
-  ctx.tools.register({
     name: "marvis_run",
     description:
-      "让 Marvis 干一件轻活，同步等它说完（翻译、总结、改写这类）。它跑在本机那个桌面 agent 里，用它的额度，不占这边的上下文。跟 codex_run 不同：这个是等结果回来，不是后台跑。",
+      "让 Marvis 干一件轻活（翻译、总结、改写这类），同步等结果。跑在本机桌面 agent 里，用它的额度。",
     schema: {
       type: "object",
       properties: {
@@ -157,6 +143,20 @@ export async function apply(ctx: Context) {
         throw error;
       } finally { await liveEnd(live); }
     },
+  });
+
+  ctx.web.api("/plugins/agents/marvis/status", async (_req: any, res: any) => {
+    await reload();
+    let body: any;
+    try {
+      const r = await marvisStatus(cfg);
+      await noteWallet(r);
+      body = { ...r, in_flight: await ledger.inFlight() };
+    } catch (error: any) {
+      body = { ok: false, error: error?.message ?? String(error) };
+    }
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
   });
 
   ctx.web.api("/plugins/agents/marvis/jobs", async (_req: any, res: any) => {

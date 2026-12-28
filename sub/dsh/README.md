@@ -40,7 +40,7 @@
 派出去的活不再只是「等结果」：从派出到验收之间，状态记在 `data/jobs/<id>.json`。
 
 - `dsh_run` 的回执里多一个 `job_id`（codex 就是 `run_id`），派出即记 `running`
-- `dsh_status` 里多一个 `in_flight`：列还没收尾的；`stale: true` 表示超过派它时给的时限还没结束——进程没了、通知也丢了，那一条就在那儿挂着
+- `agents_status`（`agent=dsh`）的结果里多一个 `in_flight`：列还没收尾的；`stale: true` 表示超过派它时给的时限还没结束——进程没了、通知也丢了，那一条就在那儿挂着
 - 标已验收用父插件总览的 `agents_ack`：`{"agent":"dsh","id":"<job_id>"}`（省 id 就把这家跑完待验收的全标掉）
 - 插件页「运行」页有一块「在跑 / 未验收」，单条能标，底下能全标
 

@@ -17,11 +17,11 @@
 | 目录 | 页面 | 工具 | 其他数据 |
 |---|---|---|---|
 | `sub/codex` | `/plugins/agents/codex/` | 见下方 Codex 工具表 | `data/runs/` 和 `data/work/` |
-| `sub/dsh` | `/plugins/agents/dsh/` | `dsh_status`、`dsh_run` | `data/runs/` 和 `data/work/` |
-| `sub/opencode` | `/plugins/agents/opencode/` | `opencode_status`、`opencode_run` | `data/runs/` 和 `data/work/` |
-| `sub/marvis` | `/plugins/agents/marvis/` | `marvis_status`、`marvis_run` | `data/live/` 临时登记 |
-| `sub/antigravity` | `/plugins/agents/antigravity/` | `antigravity_status`、`antigravity_run` | `data/live/` 临时登记 |
-| `sub/workbuddy` | `/plugins/agents/workbuddy/` | `workbuddy_status`、`workbuddy_run` | `data/runs/` 和 `data/live/` |
+| `sub/dsh` | `/plugins/agents/dsh/` | `agents_status`、`dsh_run` | `data/runs/` 和 `data/work/` |
+| `sub/opencode` | `/plugins/agents/opencode/` | `agents_status`、`opencode_run` | `data/runs/` 和 `data/work/` |
+| `sub/marvis` | `/plugins/agents/marvis/` | `agents_status`、`marvis_run` | `data/live/` 临时登记 |
+| `sub/antigravity` | `/plugins/agents/antigravity/` | `agents_status`、`antigravity_run` | `data/live/` 临时登记 |
+| `sub/workbuddy` | `/plugins/agents/workbuddy/` | `agents_status`、`workbuddy_run` | `data/runs/` 和 `data/live/` |
 
 六个子插件页都是「运行 / 设置 / 接入说明」三页签（接入说明会把各自的 README 渲染成文档，并带一键复制原文）：运行页有状态、试一句、最近几次、续聊；设置页保存到各自的 `data/config.json`；接入说明里的 README 是整段贴给对应 agent 对齐用的。Marvis 查询状态和 WorkBuddy 操作向各自页面地址发送 POST 请求，保留末尾的斜杠。
 
@@ -32,7 +32,7 @@
 - 收尾通知的形状：子插件或 agent 自己写的收尾脚本，POST 一次 `http://<宿主>:<端口>/plugins/selfcare/wake/fire`，带上 `source`（哪个代理）、`id`、`profile`（哪个分页）；唤醒插件按分页把一轮投进会话。
 - Codex 设置里的「收尾唤醒」默认开启（`notify_wake`）。成功用 `codex`，启动报错或非零退出用 `codex-fail`，手动停止不发。插件通过 `shared/notify.ts` 用空密码登录本机宿主（网关上游端口，默认 9270），带运行 ID 唤醒 `receipt` 分页。建议移除 Codex 自己的 `notify` 中对旧唤醒脚本的调用，避免成功时重复发送。
 - 四个同步的子插件（dsh / opencode / workbuddy / antigravity）结果直接回到调用方那一轮，不需要叫醒。要叫醒的是异步的（codex、marvis）。
-- 没装唤醒插件也能用，只是没人叫醒——结果自己用 `xxx_status` / `codex_tail` 去读。
+- 没装唤醒插件也能用，只是没人叫醒——结果自己用 `agents_status` / `codex_tail` 去读。
 
 唤醒插件的父仓库：[whalelife-plugin-selfcare](https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare)。
 
@@ -45,7 +45,7 @@
 3. 把目录名加到父插件 `plugin.yaml` 的 `sub:` 列表里，reload 一下。总览页会自动多出那张卡（色块、版本、最近一次、打开按钮）。
 4. 色块颜色和工具名写在父插件 `index.ts` 的 `META` 里，不写就用灰色兜底。
 
-没装、没配都不用管，`xxx_status` 会自己报「未安装 / 未配置」。
+没装、没配都不用管，`agents_status` 会自己报「未安装 / 未配置」。
 
 ## Codex
 
@@ -76,7 +76,7 @@ exe 路径带版本号（26.1117 → 26.1120），写死会烂，所以从 `Get-
 
 | 工具 | 危险 | 干什么 |
 |---|---|---|
-| `codex_status` | safe | 看 exe 找没找到、哪些在跑、最近几次结果 |
+| `agents_status` | safe | 六家共用一个入口：省 `agent` 给摘要，给 `agent` 给那一家详细（exe / 连接 / 在跑 / 最近几次） |
 | `codex_run` | ask | 后台起一次，立刻返回，不等跑完 |
 | `codex_tail` | safe | 读某次运行的事件流尾部（命令、改的文件、最后回答） |
 | `codex_read` | safe | 读任意一条线程的问答；不带参数就列最近的线程 |
@@ -92,7 +92,7 @@ exe 路径带版本号（26.1117 → 26.1120），写死会烂，所以从 `Get-
 | 子插件 | 来源 | 显示 |
 |---|---|---|
 | codex | 每次运行结束后，从其 rollout（`~/.codex/sessions`）里最后一个 `token_count` 事件取 `rate_limits`，写到 `sub/codex/data/quota.json` | `额度 5h 92% · 7d 14% · plus` |
-| marvis | `marvis_status` / 状态接口拿到 `wallet` 时写 `sub/marvis/data/quota.json` | `额度 剩 X / 共 Y` |
+| marvis | `agents_status`（或页面状态接口）拿到 `wallet` 时写 `sub/marvis/data/quota.json` | `额度 剩 X / 共 Y` |
 | workbuddy | 读 `buddy-credits` 插件的 `data/history.json` 里最近一条采样（只读，不调它） | `积分 474.57` |
 | antigravity / dsh / opencode | 没有本地可查的额度来源 | 不显示 |
 
@@ -104,7 +104,7 @@ DeepSeek Harness 的 headless CLI（`D:\DSH\DeepSeek Harness.exe` + `--expose-in
 
 | 工具 | 危险 | 干什么 |
 |---|---|---|
-| `dsh_status` | safe | exe / cli 找没找到、版本、当前权限档和模型、最近几次 |
+| `agents_status(agent=dsh)` | safe | exe / cli 找没找到、版本、当前权限档和模型、最近几次 |
 | `dsh_run` | ask | 跑一件任务，同步等结果；传 `session_id` 续上一次会话 |
 
 三点要知道：只在本机装好 DSH 才有用（没装就在设置里改 exe 路径）；凭据失效时回的是 `ACCOUNT_SIGN_IN_REQUIRED` / `ACCOUNT_TOKEN_INVALID`，去桌面版重新登录；每次调用都会在 `~/.dsh/sessions` 留文件，不会自动清。
@@ -117,7 +117,7 @@ DeepSeek Harness 的 headless CLI（`D:\DSH\DeepSeek Harness.exe` + `--expose-in
 - 局域网：设置里填 `server_url`（如 `http://192.168.1.11:28894`）和 `password`；也支持环境变量 `OPENCODE_SERVER_URL` / `OPENCODE_SERVER_PASSWORD`。
 - 流程：`POST /api/session` → `POST /api/session/{id}/prompt` → `POST /api/experimental/session/{id}/wait` → `GET /api/session/{id}/message`；超时调 `interrupt`；续聊传 `session_id`。
 - CLI 回退：只有在**未配置 `server_url`** 且本机 HTTP 不可用时，才回退旧的 `opencode run --format json`；显式配置 `server_url` 不会改跑本机命令。
-- 工具：`opencode_status`（safe）、`opencode_run`（ask，支持 `session_id` / `cwd` / `model` / `agent` / `timeout_seconds`）。
+- 工具：`agents_status`（safe，`agent=opencode`）、`opencode_run`（ask，支持 `session_id` / `cwd` / `model` / `agent` / `timeout_seconds`）。
 
 ## 页面
 
@@ -173,6 +173,7 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 
 ## 版本
 
+- 0.6.4 — 六个 `xxx_status` 合并成一个 `agents_status`（父插件注册：省 `agent` 给六家摘要，给 `agent` 返回那一家详细，内部懒加载各家模块）；各家的状态细节挪到自己的 `POST /plugins/agents/<name>/status`；十二条工具描述压缩。
 - 0.6.3 — 六个 `xxx_ack` 合并成一个 `agents_ack`（父插件注册，`{"agent":"codex|dsh|…","id":"…"}`，省 agent 就六家一起、省 id 就把待验收全标掉）；各子插件不再各占一个工具位，页面按钮仍走各自的 HTTP 端点
 - 0.6.0 — 派出即记账：六个子插件共用 `shared/jobs.ts`（`running` / `finished` / `acked`，落盘在各自 `data/jobs/`），`xxx_run` 回执带 `job_id`、`xxx_status` 带 `in_flight`、新增 `xxx_ack` 与页面「在跑 / 未验收」块（超时没回来的标 `stale`）；收尾唤醒统一走 `shared/notify.ts`（codex 成功发 `codex`、失败发 `codex-fail`）；各子插件 README 补这一节，与「自我唤醒」互相推荐
 - 0.5.2 — 总览页显示各代理的额度 / 积分（codex 的 rate_limits、marvis 的 wallet、workbuddy 的 buddy-credits）
