@@ -21,6 +21,10 @@ export type Quota =
     }
   | { at: number; kind: "wallet"; unit?: string | null; available?: number | null; total?: number | null; used?: number | null }
   | { at: number; kind: "credits"; total?: number | null; account?: string | null; label?: string | null }
+  /** 余额类（金额）：amount 是当前余额，total 是累计花费；单位 CNY / USD。 */
+  | { at: number; kind: "balance"; unit?: string | null; amount?: number | null; total?: number | null; note?: string | null }
+  /** 本地用量（没有远程余额可查的那家，比如 OpenCode）：prompts 是提问次数，tokens 是输入+输出。 */
+  | { at: number; kind: "usage"; prompts?: number | null; tokens?: number | null; cost?: number | null; note?: string | null }
   | {
       at: number;
       kind: "buckets";
@@ -83,6 +87,21 @@ export function formatQuota(q: Quota | null): string | null {
       .map((i) => `${i.name ? `${i.name}剩 ` : "剩 "}${Math.round(i.remainingPercent as number)}%`);
     if (!parts.length) return null;
     return `额度 ${parts.join(" · ")}${q.note ? ` · ${q.note}` : ""}`;
+  }
+  if (q.kind === "usage") {
+    const parts: string[] = [];
+    if (typeof q.prompts === "number") parts.push(`${q.prompts} 次`);
+    if (typeof q.tokens === "number" && q.tokens > 0) parts.push(`${compact(q.tokens)} tokens`);
+    if (typeof q.cost === "number" && q.cost > 0) parts.push(`¥${q.cost.toFixed(2)}`);
+    if (!parts.length) return null;
+    return `用量 ${parts.join(" · ")}${q.note ? ` · ${q.note}` : ""}`;
+  }
+  if (q.kind === "balance") {
+    if (typeof q.amount !== "number") return null;
+    const sym = q.unit === "CNY" ? "¥" : q.unit === "USD" ? "$" : "";
+    const cash = (n: number) => n.toFixed(2);
+    const spent = typeof q.total === "number" ? ` · 累计 ${sym}${cash(q.total)}` : "";
+    return `余额 ${sym}${cash(q.amount)}${spent}${q.note ? ` · ${q.note}` : ""}`;
   }
   if (q.kind === "credits") {
     if (q.total === undefined || q.total === null) return null;

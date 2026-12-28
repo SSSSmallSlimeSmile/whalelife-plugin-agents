@@ -48,6 +48,7 @@ async function recordRun(prompt: string, r: any, started: number, id?: string) {
     prompt: String(prompt ?? "").slice(0, 500),
     text: String(r?.text ?? r?.answer ?? "").slice(0, 2000),
     error: r?.ok ? undefined : String(r?.error ?? "").slice(0, 500),
+    timedOut: r?.timedOut === true ? true : undefined,
     conversation_id: r?.conversation_id ?? undefined,
   };
   try {

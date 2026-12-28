@@ -462,6 +462,7 @@ export async function antigravityAsk(
   if (!lastText) {
     return {
       ok: false,
+      timedOut: true,
       conversation_id: id,
       seconds: Math.round((Date.now() - t0) / 100) / 10,
       steps: maxIdx + 1,

@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dshRun, dshStatus, normalizeDsh, writeDshPatch } from "./dsh.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { refreshDshQuota } from "./quota.ts";
 import type { DshConfig as Config, DshPermission } from "./dsh.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -123,6 +124,7 @@ export async function apply(ctx: Context) {
     danger: "safe",
     run: async () => {
       await reload();
+      await refreshDshQuota(DATA).catch(() => {}); // 额度只是展示件，失败不吵
       const st = dshStatus(cfg);
       const runs = await listRuns(5);
       const now = Date.now();
@@ -229,6 +231,7 @@ export async function apply(ctx: Context) {
     let body: any;
     try {
       const now = Date.now();
+      await refreshDshQuota(DATA).catch(() => {});
       const jobs = await ledger.list();
       body = {
         ...dshStatus(cfg),

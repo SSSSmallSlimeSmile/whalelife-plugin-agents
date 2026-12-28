@@ -123,7 +123,14 @@ async function latestRun(dir: string): Promise<Kid["last"]> {
     if (!(at > 0) || (best && at <= best.at)) continue;
     const ok = typeof rec.ok === "boolean" ? rec.ok : rec.exit === 0;
     const ended = rec.ended ?? rec.endedAt;
-    best = { at, state: !ended ? "在跑" : ok ? "完成" : "失败", prompt: String(rec.prompt ?? "") };
+    // 超时 ≠ 失败：只是"没等到"，结果未知（antigravity / opencode 的长活常这样，事后还能从
+    //  它们自己的会话记录里捞到回答）。单独标出来，别让人以为活干砸了。
+    // 老记录没有 timedOut 字段（这次才补上），按 error 文案兜一刀，别让历史的超时一直挂着"失败"。
+    const timedOut =
+      rec.timedOut === true ||
+      rec.timed_out === true ||
+      (typeof rec.error === "string" && /没等到|等满/.test(rec.error));
+    best = { at, state: !ended ? "在跑" : ok ? "完成" : timedOut ? "超时" : "失败", prompt: String(rec.prompt ?? "") };
   }
   return best;
 }
@@ -156,7 +163,12 @@ export async function apply(ctx: Context) {
       }
       const card = (k: Kid) => {
         const m = META[k.dir] ?? { icon: k.dir.slice(0, 1).toUpperCase(), color: "#7a7f8d", tools: "" };
-        const st = k.last ? (k.last.state === "完成" ? "st-ok" : k.last.state === "在跑" ? "st-run" : "st-fail") : "";
+        const st = k.last
+      ? k.last.state === "完成" ? "st-ok"
+        : k.last.state === "在跑" ? "st-run"
+        : k.last.state === "超时" ? "st-wait"
+        : "st-fail"
+      : "";
         return (
           `<div class="kid">` +
           `<div class="kid-ico" style="background:${m.color}">${esc(m.icon)}</div>` +
@@ -191,6 +203,7 @@ export async function apply(ctx: Context) {
 .st-ok{background:rgba(45,157,120,.14);color:#2d9d78}
 .st-fail{background:rgba(200,60,60,.14);color:#c0392b}
 .st-run{background:rgba(200,140,30,.16);color:#b0761b}
+.st-wait{background:rgba(200,140,30,.16);color:#b0761b}
 .kid-open{margin-left:auto}
 .kid-desc{margin:4px 0 0;font-size:13px}
 .kid-tools{margin:4px 0 0;font-size:12px;opacity:.6;font-family:ui-monospace,Consolas,monospace}

@@ -45,3 +45,14 @@
 - 插件页「运行」页有一块「在跑 / 未验收」，单条能标，底下能全标
 
 为什么落盘：插件 reload 会把内存里等着的那个句柄打断，子进程还在跑、结果照样落盘。有了台账，被叫醒之后（或心跳兜底时）一眼就知道哪条派出去还没收尾，不会因为通知丢了就一路干等。台账只记事实，验收仍然是人来做。
+
+## 卡片上的额度
+
+总览页那行「余额 ¥49.56 · 累计 ¥1456.46」是 `quota.ts` 查来的：读 `~/.dsh/.credentials.yaml` 里
+`deepseek-account-platform/default` 那条的 token，带 `x-dsh-auth-token` 打
+`https://platform.deepseek.com/api/v0/users/get_user_summary`，取 `normal_wallets` 里 CNY 的
+`balance`，以及 `total_costs` 里 CNY 的 `amount`（累计花费）。
+
+- 60 秒内查过就不重复打网络（`dsh_status` 和 `/status` 都会顺手刷一次）
+- 读不到凭据、网不通、字段变了都只是卡片少一行，不影响派活
+- 用量明细（不是余额）在 `platform.deepseek.com/usage` 网页上，没有本地接口可读

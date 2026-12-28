@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { normalizeOpenCode as normalize, opencodeCatalog, opencodeRun, opencodeStatus } from "./opencode.ts";
 import type { OpenCodeConfig as Config } from "./opencode.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { refreshOpenCodeQuota } from "./quota.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
@@ -45,6 +46,7 @@ async function recordRun(prompt: string, r: any, started: number) {
     prompt: String(prompt ?? "").slice(0, 500),
     text: String(r?.text ?? "").slice(0, 2000),
     error: r?.ok ? undefined : String(r?.error ?? "").slice(0, 500),
+    timedOut: r?.timedOut === true ? true : undefined,
     session_id: r?.session_id ?? undefined,
   };
   try {
@@ -119,6 +121,7 @@ export async function apply(ctx: Context) {
     danger: "safe",
     run: async () => {
       await reload();
+      await refreshOpenCodeQuota(cfg, DATA).catch(() => {}); // 额度只是展示件，失败不吵
       const st = await opencodeStatus(cfg);
       const runs = await listRuns(5);
       return JSON.stringify({ ...st, in_flight: await ledger.inFlight(), recent: runs.map((r) => ({ id: r.id, ok: r.ok, seconds: r.seconds, prompt: r.prompt })) });
@@ -216,6 +219,7 @@ export async function apply(ctx: Context) {
     await reload();
     let body: any;
     try {
+      await refreshOpenCodeQuota(cfg, DATA).catch(() => {}); // 额度只是展示件
       body = await opencodeStatus(cfg);
     } catch (error: any) {
       body = { ok: false, error: error?.message ?? String(error) };
