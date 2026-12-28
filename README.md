@@ -2,6 +2,31 @@
 
 在「插件管理 → 无头代理」选择子插件。父插件只负责分组。各子插件独立启停，设置保存到各自的 `sub/<名称>/data/config.json`。
 
+## 安装
+
+两种装法，挑一种：
+
+1. **插件商店**：插件市场 → 社区插件 → 「无头代理」→ 安装。（商店收录之后才会有这个按钮。）
+2. **手动**：从 [Releases](https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/releases) 下载 `agents-<版本>.wlpkg.gz`，在「插件管理 → 本地安装」里选它。
+
+装之前确认 `web`、`tools` 这两个插件已经启用 —— 本插件的页面和工具都挂在它们上面。宿主版本要求见下面「兼容范围」。
+
+装完是「一个父插件 + 六个子插件」。父插件只负责分组和总览；六个子插件各自独立启停，路径、超时、沙箱这些都在自己那一页。不用的那几家停掉就行，互不影响。
+
+## 兼容范围
+
+- 宿主：`>=0.1.40 <0.2.0`（实测 0.1.40）
+- 平台：Windows / Linux / macOS（实测 win32-x64）
+- 必需插件：`web`、`tools`
+- 随包安装的子插件：`agents/codex`、`agents/dsh`、`agents/marvis`、`agents/antigravity`、`agents/workbuddy`、`agents/opencode`
+- 许可：AGPL-3.0-only，另见 `LICENSE-ADDITIONAL`
+
+## 闲置休眠
+
+六个子插件都声明了 `hibernation: true`：闲置一段时间（默认跟全局设置，5 分钟）后 worker 进程会退出，下次有人调用再自动起来，内存不白占。父插件不声明 —— 它要管子插件，常驻。
+
+有任务在跑的时候子插件不会睡（跑着算忙）。万一被 reload 或休眠掐断了，醒来会扫一遍自己的台账，把停在「在跑」的孤儿记成「补记」并说明去哪核对，不会一直挂着。
+
 ## 三分钟上手
 
 不想看后面那一堆细节，照着这四步就能派出第一句话：
@@ -218,6 +243,7 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 codex 另有自己的一套：它记 pid，醒来时比对进程创建时间，判定「已结束但没记上」就补收尾（`reconciled`）。
 
 ## 版本
+- 0.6.9 — 按主仓《插件打包规范》《投稿前自测提示词》整理投稿材料：README 补「安装」「兼容范围」「闲置休眠」三节（原来只有功能介绍，外人不知道从哪装、要什么宿主、休眠会不会丢活）；仓库补 `LICENSE` / `LICENSE-ADDITIONAL`；改为用干净发行目录、按主仓 `tools/build-community-package.mjs --from-dir` 打包，开发用的 `scripts/` 与 `.github/` 不再进包。代码逻辑无改动
 - 0.6.8 — 只重打包，代码无改动：前面几版改的是仓库里的 README（「三分钟上手」「几个词先说清」、版本列表顺序、去掉本机私有路径），但那些改动没进 0.6.7 的包，装包的人看到的是旧说明。这一版把它们打进包里
 - 0.6.7 — 失败路径：收尾与叫醒拆成 `shared/finish.ts` 的 `settle()`，六家统一「记台账 + 按需发唤醒」，并把发没发出去记进台账（`notified: sent / sent-unaccepted / failed / agent-side / off / skipped`）。规则：codex / opencode / workbuddy 成功失败都发；dsh / marvis / antigravity 成功交给它们自己的收尾钩子，插件只补**失败和超时**这一半（那一路它们发不出来）。补记（`reconciled`）现在也会叫一声（`source=<agent>-stale`），不再只能靠人发现。`wakeNotify` 收到但没投递（分页关着）单独记 `sent-unaccepted` 并告警
 - 0.6.6 — 醒来后补记：`shared/reconcile.ts`，五家启动时把 reload / 休眠留下的孤儿 `running` 按时限补记成 `finished`（`reconciled:true`，页面标「补记」），只动台账不碰进程；顺手修 dsh 的 `ledger.begin` 参数错位（cwd / timeout 之前根本没记进去）和 antigravity 结果类型缺 `timedOut`
