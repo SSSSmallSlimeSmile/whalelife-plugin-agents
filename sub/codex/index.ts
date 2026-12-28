@@ -35,6 +35,8 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { IS_MAC, IS_WINDOWS, executableFile, findExecutable, isAlive, killTree, manualKillHint, procInfo } from "../../shared/platform.ts";
 import { writeQuota } from "../../shared/quota.ts";
+import { wakeNotify } from "../../shared/notify.ts";
+import { makeJobs } from "../../shared/jobs.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
@@ -157,6 +159,8 @@ type Config = {
   gateway_skill_dir: string;
   /** 网关转发的宿主端口。 */
   gateway_upstream_port: number;
+  /** 运行结束后通知 selfcare 的 receipt 分页。 */
+  notify_wake: boolean;
   /** 给 Codex 子进程注入的代理，例如 http://127.0.0.1:10808。留空不注入。 */
   proxy: string;
 };
@@ -174,6 +178,7 @@ const DEFAULTS: Config = {
   gateway_token: "",
   gateway_skill_dir: join(homedir(), ".agents", "skills", "whalelife-readonly"),
   gateway_upstream_port: 9270,
+  notify_wake: true,
   proxy: "",
 };
 
@@ -223,6 +228,7 @@ function normalize(raw: any): Config {
     gateway_token: typeof raw?.gateway_token === "string" && /^[A-Za-z0-9_-]{32,}$/.test(raw.gateway_token.trim()) ? raw.gateway_token.trim() : "",
     gateway_skill_dir: typeof raw?.gateway_skill_dir === "string" && raw.gateway_skill_dir.trim() ? raw.gateway_skill_dir.trim() : DEFAULTS.gateway_skill_dir,
     gateway_upstream_port: Number(raw?.gateway_upstream_port) >= 1 && Number(raw?.gateway_upstream_port) <= 65535 ? Math.floor(Number(raw.gateway_upstream_port)) : DEFAULTS.gateway_upstream_port,
+    notify_wake: typeof raw?.notify_wake === "boolean" ? raw.notify_wake : DEFAULTS.notify_wake,
     proxy: normalizeProxy(raw?.proxy),
   };
 }
@@ -270,6 +276,8 @@ type Run = {
 };
 
 const alive = new Map<string, { proc: any; meta: Run }>();
+/** 派活台账（和 dsh / marvis / antigravity / workbuddy / opencode 共用一份实现）：id 就是 run_id。 */
+const ledger = makeJobs(join(DATA, "jobs"));
 
 function nowId(): string {
   const d = new Date();
@@ -577,36 +585,19 @@ export async function apply(ctx: Context) {
 
     const meta: Run = { id, prompt: opts.prompt.slice(0, 300), sandbox, cwd: work, started: Date.now() };
     await writeMeta(dir, meta);
+    // 派出即记账：插件 reload、掉通知都不丢，醒来一看就知道这条还没收尾。
+    await ledger.begin(id, opts.prompt, { sandbox, cwd: work, timeout_seconds: Math.round(Number(cfg.max_minutes || 30) * 60) });
 
-    let proc: any;
-    try {
-      proc = spawn(found.path, args, {
-        cwd: work,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-        detached: true,
-        env: buildEnv(cfg),
-      });
-    } catch (error: any) {
-      return { ok: false, error: `起不来：${error?.message ?? String(error)}` };
-    }
-
-    meta.pid = proc.pid;
-    // 立刻落盘一次：磁盘那份只在起手和结束时各写一次，中间不留 pid 的话，
-    // 外面读它的人没法判断这次是还在跑还是已经崩了。
-    await writeMeta(dir, meta);
     // 输出落到文件，不留在内存里 —— 一次跑下来事件流几百 KB。
-    const { createWriteStream } = await import("node:fs");
     const so = createWriteStream(outFile, { flags: "a" });
     const se = createWriteStream(errFile, { flags: "a" });
     so.on("error", () => { /* 写事件流失败不连累宿主 */ });
     se.on("error", () => { /* 同上 */ });
-    proc.stdout.on("data", (c: any) => so.write(c));
-    proc.stderr.on("data", (c: any) => se.write(c));
 
     // close 和 error 都可能先到：只收尾一次；spawn 失败（'error' 事件）也要落到 meta，
     // 否则 unhandled 'error' 会把宿主整个带崩。
     let finalized = false;
+    let pidSaved: Promise<void> | undefined;
     const finalize = async (code: number | null, spawnError?: any) => {
       if (finalized) return;
       finalized = true;
@@ -623,17 +614,45 @@ export async function apply(ctx: Context) {
         /* 没有就没有 */
       }
       if (!meta.stderr_tail) meta.stderr_tail = (await tailFile(errFile, 5)).slice(0, 400);
+      await pidSaved; // 极快退出时也要让结束记录最后落盘。
       try { await writeMeta(dir, meta); } catch { /* 写不上也不能抛 */ }
       if (meta.thread_id) void recordQuota(meta.thread_id);
       alive.delete(id);
+      await ledger.finish(id, { ok: code === 0 && !spawnError && !meta.killed }, { stderr: meta.stderr_tail || undefined });
       ctx.logger.info(`无头 Codex：${id} ${spawnError ? "起不来" : "结束"} exit=${code}`);
+      if (cfg.notify_wake && !meta.killed) {
+        const source = code === 0 && !spawnError ? "codex" : "codex-fail";
+        void wakeNotify({ source, id, port: cfg.gateway_upstream_port }).then((result) => {
+          if (!result.ok) ctx.logger.warn(`无头 Codex：${id} ${source} ${result.error}`);
+        });
+      }
       try { await prune(cfg.keep_runs); } catch { /* 裁剪失败不影响 */ }
     };
+
+    let proc;
+    try {
+      proc = spawn(found.path, args, {
+        cwd: work,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        detached: true,
+        env: buildEnv(cfg),
+      });
+    } catch (error: any) {
+      await finalize(null, error);
+      return { ok: false, error: `起不来：${error?.message ?? String(error)}` };
+    }
+    // 第一次 await 前就监听，避免漏掉启动失败的 error 或快速退出的 close。
     proc.on("close", (code: number | null) => { void finalize(code); });
     proc.on("error", (error: any) => { void finalize(null, error); });
+    proc.stdout.on("data", (c: any) => so.write(c));
+    proc.stderr.on("data", (c: any) => se.write(c));
 
-    alive.set(id, { proc, meta: meta });
+    meta.pid = proc.pid;
+    alive.set(id, { proc, meta });
+    pidSaved = writeMeta(dir, meta).catch(() => ctx.logger.warn(`无头 Codex：${id} 写入 pid 失败`));
     ctx.logger.info(`无头 Codex：${id} 起 pid=${proc.pid} sandbox=${sandbox} cwd=${work}`);
+    await pidSaved;
     // 不 unref：子进程的 ProcessWrap 留着，休眠巡检的 idleCheck 就会判 busy ——
     // 跑的中途不会被睡掉（睡会杀掉 worker，close 没人听，收尾就丢了）。子进程是 detached 的，
     // worker 停了它也不跟着没。
@@ -697,6 +716,7 @@ export async function apply(ctx: Context) {
         codex: found ? { path: found.path, from: found.from } : null,
         max_minutes: cfg.max_minutes,
         running: alive.size,
+        in_flight: await ledger.inFlight(),
         recent: items,
       });
     },
@@ -739,10 +759,11 @@ export async function apply(ctx: Context) {
       return JSON.stringify({
         ok: true,
         run_id: r.run!.id,
+        job_id: r.run!.id,
         pid: r.run!.pid,
         sandbox: r.run!.sandbox,
         cwd: r.run!.cwd,
-        note: "已经起在后台了，不会等它跑完。过几十秒用 codex_status 看；它跑完那条 notify 还会叫我一轮。",
+        note: "已经起在后台了，过几十秒用 codex_status 看结果。" + (cfg.notify_wake ? "收尾时会尝试唤醒 receipt 分页。" : ""),
       });
     },
   });
@@ -999,6 +1020,49 @@ export async function apply(ctx: Context) {
     },
   });
 
+  ctx.tools.register({
+    name: "codex_ack",
+    description:
+      "把 Codex 派活台账里已经验收的活标掉：给 id（就是 run_id）标那一条，不给就把所有跑完待验收的都标掉。标完 codex_status 的 in_flight 里就不再出现它们。",
+    schema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "要标的 run_id（codex_run 返回的那个），省略则把所有 finished 的都标掉" },
+      },
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      const id = typeof args?.id === "string" && args.id.trim() ? args.id.trim() : "";
+      const done = await ledger.ack(id || undefined);
+      return JSON.stringify({ ok: true, acked: done, count: done.length });
+    },
+  });
+
+  ctx.web.api("/plugins/agents/codex/jobs", async (_req: any, res: any) => {
+    const now = Date.now();
+    const jobs = await ledger.list();
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify({ ok: true, in_flight: await ledger.inFlight(now), items: jobs.slice(0, 12).map((j) => ledger.view(j, now)) }));
+  });
+
+  ctx.web.api("/plugins/agents/codex/jobs/ack", async (req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.trim() ? JSON.parse(raw) : {};
+      const id = typeof body?.id === "string" && body.id.trim() ? body.id.trim() : "";
+      const done = await ledger.ack(id || undefined);
+      return reply(200, { ok: true, acked: done, count: done.length });
+    } catch (error: any) {
+      return reply(400, { ok: false, error: error?.message ?? String(error) });
+    }
+  });
+
   ctx.web.api("/plugins/agents/codex/save", async (req: any, res: any) => {
     const reply = (code: number, body: any) => {
       res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -1104,7 +1168,7 @@ export async function apply(ctx: Context) {
         cwd: typeof body?.cwd === "string" ? body.cwd : undefined,
       });
       if (!r.ok) return reply(400, { ok: false, error: r.error });
-      return reply(200, { ok: true, run_id: r.run!.id, pid: r.run!.pid });
+      return reply(200, { ok: true, run_id: r.run!.id, job_id: r.run!.id, pid: r.run!.pid });
     } catch (error: any) {
       return reply(500, { ok: false, error: error?.message ?? String(error) });
     }
@@ -1179,6 +1243,11 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     <p class="hint">这条插件让 Codex 在后台干活：不弹窗口、不抢焦点、不模拟键盘。跑出来的线程在 Codex 应用里也能打开，接着聊。</p>
     <p class="hint">可执行文件：${found ? `<code>${esc(found.path)}</code>（${found.from === "appx" ? "自动找到" : "手填的"}）` : `<b style="color:#c00">没找到</b>，去「设置」页填路径`}</p>
   </fieldset>
+  <fieldset><legend>在跑 / 未验收</legend>
+    <div id="cdjobs" class="hint">读取中…</div>
+    <button id="cdackall" type="button">全部标已验收</button>
+    <p class="hint">一条活从派出到验收之间都挂在这儿：<code>running</code> 是派出还没结果（插件 reload 过、通知丢了也会留在这一档），<code>finished</code> 是跑完等你验。超时没回来那条会标出来。id 就是 run_id。</p>
+  </fieldset>
   <fieldset id="runsBox" hidden><legend>没有生成线程的运行</legend>
     <div id="runs" class="hint"></div>
   </fieldset>
@@ -1250,6 +1319,10 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     </div>
     <p class="hint" id="gstat">网关状态：读取中…</p>
   </fieldset>
+  <fieldset><legend>收尾唤醒</legend>
+    <label><input id="notify_wake" type="checkbox" ${cfg.notify_wake ? "checked" : ""}> 任务成功或失败时唤醒 receipt 分页</label>
+    <p class="hint">使用上方的宿主上游端口，手动停止时不发。若 Codex 自己的 notify 也调用唤醒脚本，成功时会重复发送。</p>
+  </fieldset>
   <fieldset><legend>记录</legend>
     <label for="keep">保留最近几次</label><input id="keep" type="number" min="1" max="500" value="${cfg.keep_runs}">
   </fieldset>
@@ -1288,6 +1361,7 @@ document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
 });
 $("save").onclick=async()=>{
   const body={codex_exe:$("exe").value,default_sandbox:$("sandbox").value,default_cwd:$("cwd").value,
+    notify_wake:$("notify_wake").checked,
     server_url:$("server").value,max_minutes:Number($("maxmin").value),keep_runs:Number($("keep").value),model:$("model").value,reasoning_effort:$("reasoning").value,
     gateway_token:$("gtoken").value,gateway_upstream_port:Number($("gport").value),proxy:$("proxy").value,writable_roots:$("wroots").value};
   $("save").disabled=true;
@@ -1327,7 +1401,38 @@ async function loadRuns(){
       '</div>').join("");
   }catch(e){$("runs").textContent="读取失败："+e;}
 }
+async function codexJobs(){
+  const box=$("cdjobs");if(!box)return;
+  const e=(t)=>String(t==null?"":t).replace(/&/g,"&amp;").replace(/</g,"&lt;");
+  try{
+    const r=await fetch("/plugins/agents/codex/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    const j=await r.json();
+    const list=(j.ok&&j.in_flight)||[];
+    if(!list.length){box.textContent="没有在跑的、也没有待验收的。";return;}
+    box.innerHTML=list.map(function(x){
+      const tag=x.state==="running"?(x.stale?"在跑（超时没回来，去 runs 里核对）":"在跑"):"待验收";
+      return '<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+e(x.id)+'</b> · '+e(tag)+' · '+x.seconds+' 秒'
+        +(x.ok===true?" · 成功":x.ok===false?" · 失败":"")
+        +(x.error?'<div style="color:#c00">'+e(String(x.error).slice(0,200))+'</div>':"")
+        +'<div style="color:#666;margin-top:4px">'+e(String(x.prompt||"").slice(0,100))+'</div>'
+        +(x.state==="finished"?' <button type="button" class="cdack" data-id="'+e(x.id)+'">标已验收</button>':"")
+        +'</div>';
+    }).join("");
+    box.querySelectorAll(".cdack").forEach(function(b){
+      b.onclick=async function(){
+        b.disabled=true;
+        try{ await fetch("/plugins/agents/codex/jobs/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:b.dataset.id})}); }catch(err){}
+        codexJobs();
+      };
+    });
+  }catch(err){box.textContent="读不到："+err;}
+}
+if($("cdackall"))$("cdackall").onclick=async()=>{
+  try{ await fetch("/plugins/agents/codex/jobs/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}); }catch(err){}
+  codexJobs();
+};
 loadRuns();
+codexJobs();
 fillReasoning();
 if($("model")&&$("model").tagName==="SELECT"){$("model").onchange=()=>{$("reasoning").value="";fillReasoning();};}
 async function loadThreads(){
@@ -1360,7 +1465,7 @@ $("resumego").onclick=async()=>{
     const r=await fetch("/plugins/agents/codex/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const j=await r.json();
     $("resumemsg").textContent=j.ok?("已派 "+j.run_id+"，后台跑"):("失败："+(j.error||"未知"));
-    if(j.ok){$("resumeprompt").value="";setTimeout(()=>{if(typeof loadRuns==="function")loadRuns();if(typeof loadThreads==="function")loadThreads();},1500);}
+    if(j.ok){$("resumeprompt").value="";setTimeout(()=>{if(typeof loadRuns==="function")loadRuns();if(typeof codexJobs==="function")codexJobs();if(typeof loadThreads==="function")loadThreads();},1500);}
   }catch(e){$("resumemsg").textContent="失败："+e;}
   finally{$("resumego").disabled=false;}
 };

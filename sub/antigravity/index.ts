@@ -7,6 +7,7 @@ import { mkdir, readFile, readdir, writeFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { antigravityAsk, antigravityStatus, normalizeAntigravity as normalize } from "./antigravity.ts";
+import { makeJobs } from "../../shared/jobs.ts";
 import type { AntigravityConfig as Config } from "./antigravity.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -35,10 +36,10 @@ function runId(t: number): string {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${Math.random().toString(36).slice(2, 6)}`;
 }
 /** 记一条运行记录到 data/runs/<id>.json，只留最近 RUN_KEEP 条。记不上不影响这次结果。 */
-async function recordRun(prompt: string, r: any, started: number) {
+async function recordRun(prompt: string, r: any, started: number, id?: string) {
   const ended = Date.now();
   const rec: any = {
-    id: runId(started),
+    id: id || runId(started),
     started,
     ended,
     seconds: Number(((ended - started) / 1000).toFixed(1)),
@@ -66,6 +67,8 @@ async function listRuns(limit: number): Promise<any[]> {
   return out;
 }
 
+const ledger = makeJobs(join(DATA, "jobs"));
+
 export async function apply(ctx: Context) {
   let cfg: Config = normalize(null);
   const reload = async () => {
@@ -78,21 +81,28 @@ export async function apply(ctx: Context) {
   await reload();
 
   async function ask(prompt: string, args: any) {
+    const use: Config = { ...cfg };
+    if (typeof args?.model === "string" && args.model.trim()) use.model = args.model.trim();
+    const t = Number(args?.timeout_seconds);
+    if (t > 0) use.timeout_seconds = Math.min(1800, Math.floor(t));
+    const sessionId = typeof args?.session_id === "string" ? args.session_id.trim() : "";
+    const t0 = Date.now();
+    const jobId = runId(t0);
+    // 派出即记账：中途 reload、掉通知都不丢，醒来一看就知道这条还没收尾。
+    await ledger.begin(jobId, prompt, { timeout_seconds: use.timeout_seconds, session_id: sessionId || undefined });
     const live = await liveBegin("antigravity", prompt);
     try {
-      const use: Config = { ...cfg };
-      if (typeof args?.model === "string" && args.model.trim()) use.model = args.model.trim();
-      const t = Number(args?.timeout_seconds);
-      if (t > 0) use.timeout_seconds = Math.min(1800, Math.floor(t));
-      const sessionId = typeof args?.session_id === "string" ? args.session_id.trim() : "";
-      const t0 = Date.now();
       const r = await antigravityAsk(use, prompt, sessionId ? { sessionId } : undefined);
-      await recordRun(prompt, r, t0);
+      await recordRun(prompt, r, t0, jobId);
+      await ledger.finish(jobId, r, { conversation_id: r?.conversation_id, session_id: r?.conversation_id });
       if (r.ok && r.version && r.version !== cfg.version_seen) {
         cfg = { ...cfg, version_seen: r.version };
         try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
       }
-      return r;
+      return { ...r, job_id: jobId };
+    } catch (error: any) {
+      await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
+      throw error;
     } finally { await liveEnd(live); }
   }
 
@@ -104,7 +114,7 @@ export async function apply(ctx: Context) {
     danger: "safe",
     run: async () => {
       await reload();
-      return JSON.stringify(await antigravityStatus(cfg));
+      return JSON.stringify({ ...(await antigravityStatus(cfg)), in_flight: await ledger.inFlight() });
     },
   });
 
@@ -132,6 +142,49 @@ export async function apply(ctx: Context) {
       if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
       return JSON.stringify(await ask(prompt, args));
     },
+  });
+
+  ctx.tools.register({
+    name: "antigravity_ack",
+    description:
+      "把 Antigravity 派活台账里已经验收的活标掉：给 id 标那一条，不给就把所有跑完待验收的都标掉。标完 antigravity_status 的 in_flight 里就不再出现它们。",
+    schema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "要标的 job_id（antigravity_run 返回的那个），省略则把所有 finished 的都标掉" },
+      },
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      const id = typeof args?.id === "string" && args.id.trim() ? args.id.trim() : "";
+      const done = await ledger.ack(id || undefined);
+      return JSON.stringify({ ok: true, acked: done, count: done.length });
+    },
+  });
+
+  ctx.web.api("/plugins/agents/antigravity/jobs", async (_req: any, res: any) => {
+    const now = Date.now();
+    const jobs = await ledger.list();
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify({ ok: true, in_flight: await ledger.inFlight(now), items: jobs.slice(0, 12).map((j) => ledger.view(j, now)) }));
+  });
+
+  ctx.web.api("/plugins/agents/antigravity/jobs/ack", async (req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.trim() ? JSON.parse(raw) : {};
+      const id = typeof body?.id === "string" && body.id.trim() ? body.id.trim() : "";
+      const done = await ledger.ack(id || undefined);
+      return reply(200, { ok: true, acked: done, count: done.length });
+    } catch (error: any) {
+      return reply(400, { ok: false, error: error?.message ?? String(error) });
+    }
   });
 
   ctx.web.api("/plugins/agents/antigravity/save", async (req: any, res: any) => {
@@ -262,6 +315,11 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     <button id="agrun" type="button">发</button>
     <div id="agout" class="hint" style="white-space:pre-wrap"></div>
   </fieldset>
+  <fieldset><legend>在跑 / 未验收</legend>
+    <p class="hint">派出去还没等到它收尾的活都在这里：<b>在跑</b>是派出去了还没回来，<b>待验收</b>是跑完了等我验（验完点「标已验收」）。超过派它时给的时限还没结束的会标「可能挂了」——那是通知丢了或者进程没了，要去运行记录里核对。</p>
+    <div id="jobs" class="hint">读取中…</div>
+    <button id="agackall" type="button">全部标已验收</button>
+  </fieldset>
   <fieldset><legend>最近几次</legend>
     <div id="runs" class="hint">读取中…</div>
   </fieldset>
@@ -330,8 +388,33 @@ async function agrun(){
     agshow(j.ok?((j.seconds?"("+j.seconds+"s) ":"")+j.answer):("失败："+(j.error||"未知")));
   }catch(e){agshow("失败："+e);}
   finally{b.disabled=false;}
-  agload(); agRuns();
+  agload(); agRuns(); agJobs();
 }
+async function agJobs(){
+  const box=$("jobs");
+  try{
+    const r=await fetch("/plugins/agents/antigravity/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    const j=await r.json();
+    const list=j.in_flight||[];
+    if(!list.length){box.textContent="没有在跑的，也没有待验收的。";return;}
+    box.innerHTML=list.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+({running:"在跑",finished:"待验收"}[x.state]||x.state)
+      +(x.stale?' · <span style="color:#c00">可能挂了</span>':"")+(x.state==="finished"&&x.ok===false?' · <span style="color:#c00">失败</span>':"")
+      +(x.seconds!=null?' · '+x.seconds+' 秒':"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'
+      +(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,200))+'</div>':"")
+      +(x.state==="finished"?' <button type="button" class="agack" data-id="'+esc(x.id)+'">标已验收</button>':"")+'</div>').join("");
+    box.querySelectorAll(".agack").forEach(b=>b.onclick=async()=>{
+      b.disabled=true;
+      try{ await fetch("/plugins/agents/antigravity/jobs/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:b.dataset.id})}); }
+      catch(e){ msg("标失败："+e,"#c00"); }
+      agJobs();
+    });
+  }catch(e){box.textContent="读取失败："+e;}
+}
+if($("agackall"))$("agackall").onclick=async()=>{
+  try{ await fetch("/plugins/agents/antigravity/jobs/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}); msg("已标"); }
+  catch(e){ msg("标失败："+e,"#c00"); }
+  agJobs();
+};
 async function agload(){
   const el=$("aginfo");
   el.textContent="读取中…";
@@ -358,6 +441,7 @@ $("agcheck").onclick=agload;
 $("agrun").onclick=agrun;
 agload();
 agRuns();
+agJobs();
 function mdRender(src){
   const esc=(s)=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
   const inline=(t)=>esc(t)

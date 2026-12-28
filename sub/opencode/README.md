@@ -68,3 +68,14 @@ opencode run --format json [--session <id>] [--model <provider/model>] [--agent 
 - `server_url` / `password` 是明文保存在插件 `data/config.json`；注意 WL 控制台的访问权限。
 - 不读取也不修改 OpenCode 的数据库；会话可见性由 OpenCode 服务自身决定。
 - HTTP 模式下 `cwd` 是 **OpenCode 服务所在机器** 的路径，容器里填本机容器路径无意义。
+
+## 在跑 / 未验收
+
+派出去的活不再只是「等结果」：从派出到验收之间，状态记在 `data/jobs/<id>.json`。
+
+- `opencode_run` 的回执里多一个 `job_id`（codex 就是 `run_id`），派出即记 `running`
+- `opencode_status` 里多一个 `in_flight`：列还没收尾的；`stale: true` 表示超过派它时给的时限还没结束——进程没了、通知也丢了，那一条就在那儿挂着
+- `opencode_ack` 标已验收：给 id 标一条，不给就把所有跑完待验收的都标掉
+- 插件页「运行」页有一块「在跑 / 未验收」，单条能标，底下能全标
+
+为什么落盘：插件 reload 会把内存里等着的那个句柄打断，子进程还在跑、结果照样落盘。有了台账，被叫醒之后（或心跳兜底时）一眼就知道哪条派出去还没收尾，不会因为通知丢了就一路干等。台账只记事实，验收仍然是人来做。

@@ -25,6 +25,17 @@
 
 六个子插件页都是「运行 / 设置 / 接入说明」三页签（接入说明会把各自的 README 渲染成文档，并带一键复制原文）：运行页有状态、试一句、最近几次、续聊；设置页保存到各自的 `data/config.json`；接入说明里的 README 是整段贴给对应 agent 对齐用的。Marvis 查询状态和 WorkBuddy 操作向各自页面地址发送 POST 请求，保留末尾的斜杠。
 
+## 搭配「自我唤醒」：跑完怎么把人叫醒
+
+这里只管**派活、收结果**。异步跑完怎么叫醒（把一轮排进会话），交给 [whalelife-plugin-wake](https://github.com/SSSSmallSlimeSmile/whalelife-plugin-wake)（自诊 `selfcare` 的子插件）。
+
+- 收尾通知的形状：子插件或 agent 自己写的收尾脚本，POST 一次 `http://<宿主>:<端口>/plugins/selfcare/wake/fire`，带上 `source`（哪个代理）、`id`、`profile`（哪个分页）；唤醒插件按分页把一轮投进会话。
+- Codex 设置里的「收尾唤醒」默认开启（`notify_wake`）。成功用 `codex`，启动报错或非零退出用 `codex-fail`，手动停止不发。插件通过 `shared/notify.ts` 用空密码登录本机宿主（网关上游端口，默认 9270），带运行 ID 唤醒 `receipt` 分页。建议移除 Codex 自己的 `notify` 中对旧唤醒脚本的调用，避免成功时重复发送。
+- 四个同步的子插件（dsh / opencode / workbuddy / antigravity）结果直接回到调用方那一轮，不需要叫醒。要叫醒的是异步的（codex、marvis）。
+- 没装唤醒插件也能用，只是没人叫醒——结果自己用 `xxx_status` / `codex_tail` 去读。
+
+唤醒插件的父仓库：[whalelife-plugin-selfcare](https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare)。
+
 ## 自己接一个无头（欢迎自己动手）
 
 这套插件不为每一种无头写死。`sub/` 下面每个子插件都是独立的小插件，谁都可以照 `sub/codex` 的形状再写一个挂上来——说一句 prompt 进去、一段回答出来，不管背后是 CLI、HTTP 还是别的协议。有新玩法就加，不用等我们。
@@ -162,6 +173,7 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 
 ## 版本
 
+- 0.6.0 — 派出即记账：六个子插件共用 `shared/jobs.ts`（`running` / `finished` / `acked`，落盘在各自 `data/jobs/`），`xxx_run` 回执带 `job_id`、`xxx_status` 带 `in_flight`、新增 `xxx_ack` 与页面「在跑 / 未验收」块（超时没回来的标 `stale`）；收尾唤醒统一走 `shared/notify.ts`（codex 成功发 `codex`、失败发 `codex-fail`）；各子插件 README 补这一节，与「自我唤醒」互相推荐
 - 0.5.2 — 总览页显示各代理的额度 / 积分（codex 的 rate_limits、marvis 的 wallet、workbuddy 的 buddy-credits）
 - 0.5.1 — 新增「额外可写目录」（workspace-write 下给 `cwd` 之外的目录当可写根）；`marvis_run` / 设置页「任务时间上限」300 → 540 秒（宿主插件调用默认 600 秒就切，故封顶 540）
 - 0.5.x — 新增 `sub/opencode`（OpenCode HTTP API，本机自动发现 / 局域网 `server_url` + 密码，CLI 回退）；WorkBuddy ACP / Marvis 网关支持局域网配置；Windows / Linux / macOS 跨平台支持

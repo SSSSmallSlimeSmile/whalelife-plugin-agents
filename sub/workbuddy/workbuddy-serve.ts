@@ -220,4 +220,29 @@ export async function workbuddyServeStatus(dataDir: string, port = 8765): Promis
   return { ok: true, running: true, port, url: c.url, password: c.password, pid, log: logPath };
 }
 
+/** 探一眼网关首页：这版 CLI 是 lite 包，可能根本没带网页界面（页面只有一句 “Web UI is not built”）。
+ *  不探的话，页面会给出一个点开就是提示页的死链接，让人以为是插件起错了。 */
+export async function workbuddyWebUiBuilt(url: string, password: string): Promise<{ built: boolean; note: string }> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 4000);
+  try {
+    const r = await fetch(url, {
+      headers: { "x-codebuddy-request": "1", authorization: `Bearer ${password}` },
+      signal: ac.signal,
+    });
+    const html = await r.text();
+    if (/Web UI is not built/i.test(html)) {
+      return {
+        built: false,
+        note: "这版 CLI 没带网页界面（lite 包），页面自己写着「Web UI is not built」。网关和 ACP 都是通的，登录态由 CLI 自己保存（~/.workbuddy/auth、~/.codebuddy），派活不靠这个网页。",
+      };
+    }
+    return { built: true, note: "" };
+  } catch (e: any) {
+    return { built: false, note: "没能读到网关首页：" + (e?.message ?? String(e)) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const wbServeExists = (p: string) => existsSync(p);

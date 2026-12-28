@@ -8,8 +8,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { workbuddyStatus, workbuddyProbe, normalizeWorkBuddy as normalize } from "./workbuddy.ts";
 import type { WorkBuddyConfig as Config } from "./workbuddy.ts";
-import { workbuddyServeStart, workbuddyServeStatus, workbuddyServeStop } from "./workbuddy-serve.ts";
+import { workbuddyServeStart, workbuddyServeStatus, workbuddyServeStop, workbuddyWebUiBuilt } from "./workbuddy-serve.ts";
 import { workbuddyAcpRun, workbuddyAcpSessions, workbuddyAcpReady } from "./workbuddy-acp.ts";
+import { makeJobs } from "../../shared/jobs.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
@@ -86,6 +87,8 @@ async function workbuddyRun(cfg: Config, prompt: string, sessionId?: string): Pr
   return await workbuddyProbe(cfg, prompt);
 }
 
+const ledger = makeJobs(join(DATA, "jobs"));
+
 export async function apply(ctx: Context) {
   let cfg: Config = normalize(null);
   const reload = async () => {
@@ -106,7 +109,7 @@ export async function apply(ctx: Context) {
     run: async () => {
       await reload();
       const st: any = await workbuddyStatus(cfg);
-      return JSON.stringify({ ...st, acp: await workbuddyAcpReady(cfg) });
+      return JSON.stringify({ ...st, acp: await workbuddyAcpReady(cfg), in_flight: await ledger.inFlight() });
     },
   });
 
@@ -128,18 +131,73 @@ export async function apply(ctx: Context) {
       const prompt = String(args?.prompt ?? "").trim();
       if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
       const sessionId = typeof args?.session_id === "string" && args.session_id.trim() ? args.session_id.trim() : "";
+      const t0 = Date.now();
+      const jobId = runId(t0);
+      // 派出即记账：插件 reload、掉通知都不丢，醒来一看就知道这条还没收尾。
+      await ledger.begin(jobId, prompt, { session_id: sessionId || undefined });
       const live = await liveBegin("workbuddy", prompt);
       try {
-        const t0 = Date.now();
         const r: any = await workbuddyRun(cfg, prompt, sessionId);
         await recordRun(prompt, r, t0);
+        await ledger.finish(jobId, r, { session_id: r?.session_id });
         if (r.ok && r.version && r.version !== cfg.version_seen) {
           cfg = { ...cfg, version_seen: r.version };
           try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响 */ }
         }
-        return JSON.stringify(r);
+        return JSON.stringify({ ...r, job_id: jobId });
+      } catch (error: any) {
+        await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
+        throw error;
       } finally { await liveEnd(live); }
     },
+  });
+
+  ctx.tools.register({
+    name: "workbuddy_ack",
+    description:
+      "把 WorkBuddy 派活台账里已经验收的活标掉：给 id 标那一条，不给就把所有跑完待验收的都标掉。标完 workbuddy_status 的 in_flight 里就不再出现它们。",
+    schema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "要标的 job_id（workbuddy_run 返回的那个），省略则把所有 finished 的都标掉" },
+      },
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      const id = typeof args?.id === "string" && args.id.trim() ? args.id.trim() : "";
+      const done = await ledger.ack(id || undefined);
+      return JSON.stringify({ ok: true, acked: done, count: done.length });
+    },
+  });
+
+  ctx.web.api("/plugins/agents/workbuddy/jobs", async (_req: any, res: any) => {
+    const now = Date.now();
+    const jobs = await ledger.list();
+    const body = {
+      ok: true,
+      in_flight: await ledger.inFlight(now),
+      items: jobs.slice(0, 12).map((j) => ledger.view(j, now)),
+    };
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  });
+
+  ctx.web.api("/plugins/agents/workbuddy/jobs/ack", async (req: any, res: any) => {
+    const reply2 = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.trim() ? JSON.parse(raw) : {};
+      const id = typeof body?.id === "string" && body.id.trim() ? body.id.trim() : "";
+      const done = await ledger.ack(id || undefined);
+      return reply2(200, { ok: true, acked: done, count: done.length });
+    } catch (error: any) {
+      return reply2(400, { ok: false, error: error?.message ?? String(error) });
+    }
   });
 
   ctx.web.api("/plugins/agents/workbuddy/save", async (req: any, res: any) => {
@@ -181,24 +239,39 @@ export async function apply(ctx: Context) {
         const prompt = String(body?.prompt ?? "回答两个字：收到").slice(0, 2000);
         const sid = typeof body?.session_id === "string" && body.session_id.trim() ? body.session_id.trim() : "";
         const t0 = Date.now();
+        const jobId = runId(t0);
+        await ledger.begin(jobId, prompt, { session_id: sid || undefined });
         const live = await liveBegin("workbuddy", prompt);
         let r: any;
         try {
           r = await workbuddyRun(cfg, prompt, sid);
+        } catch (error: any) {
+          await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
+          throw error;
         } finally { await liveEnd(live); }
         await recordRun(prompt, r, t0);
+        await ledger.finish(jobId, r, { session_id: r?.session_id });
         if (r.ok && r.version && r.version !== cfg.version_seen) {
           cfg = { ...cfg, version_seen: r.version };
           try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响 */ }
         }
-        return reply(200, r);
+        return reply(200, { ...r, job_id: jobId });
       }
       if (action === "sessions") {
         return reply(200, await workbuddyAcpSessions(cfg, 20));
       }
       if (action === "login") {
         const info = await workbuddyServeStart(cfg, DATA, cfg.port || 8765);
-        return reply(info.ok ? 200 : 502, info);
+        // 网关起来了不等于登录页能开：lite 包没有 web-ui，点开只有一句提示。
+        // 探一眼，把「链接是死的」直接说在页面上，别让人以为是起服务失败。
+        let web_ui: boolean | undefined;
+        let warning: string | undefined;
+        if (info.ok && info.url) {
+          const probe = await workbuddyWebUiBuilt(info.url, info.password);
+          web_ui = probe.built;
+          if (!probe.built) warning = probe.note;
+        }
+        return reply(info.ok ? 200 : 502, { ...info, web_ui, warning });
       }
       if (action === "serve") {
         return reply(200, await workbuddyServeStatus(DATA, cfg.port || 8765));
@@ -288,7 +361,7 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
       <div><button id="wbstop" type="button">停掉</button></div>
       <div><button id="wbcheck" type="button">查一次</button></div>
     </div>
-    <p class="hint">登录态由 CLI 自己存（走过一次 ACP authenticate 后 <code>-p</code> 就能用）。失效时可在「设置」手填 token，或重走一次 ACP 登录。</p>
+    <p class="hint">登录态由 CLI 自己存（走过一次 ACP authenticate 后 <code>-p</code> 就能用）。失效时可在「设置」手填 token，或重走一次 ACP 登录。这版 CLI 是 lite 包、没带网页界面，「起登录页」起的是网关本身，点开的页面只有一句「Web UI is not built」——派活不走它。</p>
     <div id="wburl" class="hint"></div>
   </fieldset>
   <fieldset><legend>试一句</legend>
@@ -304,6 +377,11 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
       <div><select id="wbsesslist"><option value="">— 先点「列出会话」 —</option></select></div>
     </div>
     <p class="hint">网关（--serve）在跑时才会话 id；网关没起时「发」自动退回 <code>-p</code>，那一句就没有会话 id。</p>
+  </fieldset>
+  <fieldset><legend>在跑 / 未验收</legend>
+    <div id="wbjobs" class="hint">读取中…</div>
+    <button id="wbackall" type="button">全部标已验收</button>
+    <p class="hint">一条活从派出到验收之间都挂在这儿：<code>running</code> 是派出还没结果（插件 reload 过、通知丢了也会留在这一档），<code>finished</code> 是跑完等你验。超时没回来那条会标出来。</p>
   </fieldset>
   <fieldset><legend>最近几次</legend>
     <div id="runs" class="hint">读取中…</div>
@@ -391,6 +469,12 @@ if($("wbcheck"))$("wbcheck").onclick=wbload;
 const wbshowUrl=(j)=>{
   const box=$("wburl");if(!box)return;
   if(!j||!j.url){box.innerHTML=j&&j.error?("起不来："+j.error):"登录页没在跑。";return;}
+  if(j.web_ui===false){
+    box.innerHTML="网关起来了（端口 "+j.port+"，密码 <code>"+(j.password||"?")+"</code>），但这版 CLI 没打包网页界面，那个链接点开只有一句「Web UI is not built」，别去试。"
+      +"<br>"+(j.warning||"")
+      +"<br>派活不用它：直接点下面的「发」，走 CLI 自己的登录态。";
+    return;
+  }
   box.innerHTML="登录页：<a href='"+j.url+"' target='_blank' rel='noreferrer'>"+j.url.replace(/[?]password=.*/,"?password=…")+"</a>"
     +"<br>密码 <code>"+(j.password||"?")+"</code>（链接里已经带了，一般不用手抄）"
     +"<br>登录完回来点「试一句」。";
@@ -414,7 +498,7 @@ if($("wbprobe"))$("wbprobe").onclick=async()=>{
     if(j.session_id)$("wbsess").value=j.session_id;
   }
   catch(e){wbshow("失败："+e);}finally{$("wbprobe").disabled=false;}
-  wbload(); wbRuns();
+  wbload(); wbRuns(); wbJobs();
 };
 if($("wbsessions"))$("wbsessions").onclick=async()=>{
   const sel=$("wbsesslist");sel.innerHTML="<option value=''>读取中…</option>";
@@ -473,8 +557,38 @@ $("docCopy").onclick=async()=>{
   catch(e){ const r=document.createRange(); r.selectNodeContents($("readmetext")); const sl=getSelection(); sl.removeAllRanges(); sl.addRange(r); $("docMsg").textContent="已选中，按 Ctrl+C"; }
   setTimeout(()=>{$("docMsg").textContent="";},2500);
 };
+async function wbJobs(){
+  const box=$("wbjobs");if(!box)return;
+  try{
+    const r=await fetch("/plugins/agents/workbuddy/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    const j=await r.json();
+    const list=j.in_flight||[];
+    if(!list.length){box.textContent="没有在跑的、也没有待验收的。";return;}
+    box.innerHTML=list.map(function(x){
+      const tag=x.state==="running"?(x.stale?"在跑（超时没回来，去 runs 里核对）":"在跑"):"待验收";
+      return '<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+esc(tag)+' · '+x.seconds+' 秒'
+        +(x.ok===true?" · 成功":x.ok===false?" · 失败":"")
+        +(x.error?'<div style="color:#c00">'+esc(String(x.error).slice(0,200))+'</div>':"")
+        +'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,100))+'</div>'
+        +(x.state==="finished"?' <button type="button" class="wback" data-id="'+esc(x.id)+'">标已验收</button>':"")
+        +'</div>';
+    }).join("");
+    box.querySelectorAll(".wback").forEach(function(b){
+      b.onclick=async function(){
+        b.disabled=true;
+        try{ await fetch("/plugins/agents/workbuddy/jobs/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:b.dataset.id})}); }catch(e){}
+        wbJobs();
+      };
+    });
+  }catch(e){box.textContent="读不到："+e;}
+}
+if($("wbackall"))$("wbackall").onclick=async()=>{
+  try{ await fetch("/plugins/agents/workbuddy/jobs/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}); msg("已标"); }catch(e){}
+  wbJobs();
+};
 wbload();
 wbRuns();
+wbJobs();
 </script></body></html>`);
     },
     { title: "无头 WorkBuddy", settings: true },

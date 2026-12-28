@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeOpenCode as normalize, opencodeCatalog, opencodeRun, opencodeStatus } from "./opencode.ts";
 import type { OpenCodeConfig as Config } from "./opencode.ts";
+import { makeJobs } from "../../shared/jobs.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DATA = join(HERE, "data");
@@ -64,6 +65,8 @@ async function listRuns(limit: number): Promise<any[]> {
   return out;
 }
 
+const ledger = makeJobs(join(DATA, "jobs"));
+
 export async function apply(ctx: Context) {
   let cfg: Config = normalize(null);
   const reload = async () => {
@@ -79,6 +82,13 @@ export async function apply(ctx: Context) {
   const doRun = async (prompt: string, opts: any) => {
     const live = await liveBegin("opencode", prompt);
     const t0 = Date.now();
+    const jobId = runId(t0);
+    const wantTimeout = Number(opts?.timeout_seconds);
+    // 派出即记账：插件 reload、掉通知都不丢，醒来一看就知道这条还没收尾。
+    await ledger.begin(jobId, prompt, {
+      timeout_seconds: wantTimeout > 0 ? Math.min(3600, Math.floor(wantTimeout)) : cfg.timeout_seconds,
+      session_id: typeof opts?.session_id === "string" && opts.session_id.trim() ? opts.session_id.trim() : undefined,
+    });
     try {
       // HTTP 模式下 cwd 是 OpenCode 服务所在机器上的目录；未配置就不传，让服务用自己的默认目录。
       const cwd = typeof opts?.cwd === "string" && opts.cwd.trim() ? opts.cwd.trim() : cfg.default_cwd;
@@ -91,7 +101,11 @@ export async function apply(ctx: Context) {
         timeoutSeconds: t > 0 ? Math.min(3600, Math.floor(t)) : cfg.timeout_seconds,
       });
       await recordRun(prompt, r, t0);
-      return r;
+      await ledger.finish(jobId, r, { session_id: (r as any)?.session_id });
+      return { ...(r as any), job_id: jobId };
+    } catch (error: any) {
+      await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
+      throw error;
     } finally {
       await liveEnd(live);
     }
@@ -107,7 +121,7 @@ export async function apply(ctx: Context) {
       await reload();
       const st = await opencodeStatus(cfg);
       const runs = await listRuns(5);
-      return JSON.stringify({ ...st, recent: runs.map((r) => ({ id: r.id, ok: r.ok, seconds: r.seconds, prompt: r.prompt })) });
+      return JSON.stringify({ ...st, in_flight: await ledger.inFlight(), recent: runs.map((r) => ({ id: r.id, ok: r.ok, seconds: r.seconds, prompt: r.prompt })) });
     },
   });
 
@@ -134,6 +148,49 @@ export async function apply(ctx: Context) {
       if (!prompt) return JSON.stringify({ ok: false, error: "prompt 不能为空" });
       return JSON.stringify(await doRun(prompt, args));
     },
+  });
+
+  ctx.tools.register({
+    name: "opencode_ack",
+    description:
+      "把 OpenCode 派活台账里已经验收的活标掉：给 id 标那一条，不给就把所有跑完待验收的都标掉。标完 opencode_status 的 in_flight 里就不再出现它们。",
+    schema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "要标的 job_id（opencode_run 返回的那个），省略则把所有 finished 的都标掉" },
+      },
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      const id = typeof args?.id === "string" && args.id.trim() ? args.id.trim() : "";
+      const done = await ledger.ack(id || undefined);
+      return JSON.stringify({ ok: true, acked: done, count: done.length });
+    },
+  });
+
+  ctx.web.api("/plugins/agents/opencode/jobs", async (_req: any, res: any) => {
+    const now = Date.now();
+    const jobs = await ledger.list();
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify({ ok: true, in_flight: await ledger.inFlight(now), items: jobs.slice(0, 12).map((j) => ledger.view(j, now)) }));
+  });
+
+  ctx.web.api("/plugins/agents/opencode/jobs/ack", async (req: any, res: any) => {
+    const reply = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.trim() ? JSON.parse(raw) : {};
+      const id = typeof body?.id === "string" && body.id.trim() ? body.id.trim() : "";
+      const done = await ledger.ack(id || undefined);
+      return reply(200, { ok: true, acked: done, count: done.length });
+    } catch (error: any) {
+      return reply(400, { ok: false, error: error?.message ?? String(error) });
+    }
   });
 
   ctx.web.api("/plugins/agents/opencode/save", async (req: any, res: any) => {
@@ -280,6 +337,11 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     <button id="ocrun" type="button">发</button>
     <div id="ocout" class="hint" style="white-space:pre-wrap"></div>
   </fieldset>
+  <fieldset><legend>在跑 / 未验收</legend>
+    <div id="ocjobs" class="hint">读取中…</div>
+    <button id="ocackall" type="button">全部标已验收</button>
+    <p class="hint">一条活从派出到验收之间都挂在这儿：<code>running</code> 是派出还没结果（插件 reload 过、通知丢了也会留在这一档），<code>finished</code> 是跑完等你验。超时没回来那条会标出来。</p>
+  </fieldset>
   <fieldset><legend>最近几次</legend>
     <div id="runs" class="hint">读取中…</div>
   </fieldset>
@@ -404,8 +466,38 @@ async function ocrun(){
     if(j.session_id)$("ocsess").value=j.session_id;
   }catch(e){ocshow("失败："+e);}
   finally{b.disabled=false;}
-  ocload(); ocRuns();
+  ocload(); ocRuns(); ocJobs();
 }
+async function ocJobs(){
+  const box=$("ocjobs");if(!box)return;
+  try{
+    const r=await fetch("/plugins/agents/opencode/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    const j=await r.json();
+    const list=j.in_flight||[];
+    if(!list.length){box.textContent="没有在跑的、也没有待验收的。";return;}
+    box.innerHTML=list.map(function(x){
+      const tag=x.state==="running"?(x.stale?"在跑（超时没回来，去 runs 里核对）":"在跑"):"待验收";
+      return '<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+esc(tag)+' · '+x.seconds+' 秒'
+        +(x.ok===true?" · 成功":x.ok===false?" · 失败":"")
+        +(x.error?'<div style="color:#c00">'+esc(String(x.error).slice(0,200))+'</div>':"")
+        +'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,100))+'</div>'
+        +(x.state==="finished"?' <button type="button" class="ocack" data-id="'+esc(x.id)+'">标已验收</button>':"")
+        +'</div>';
+    }).join("");
+    box.querySelectorAll(".ocack").forEach(function(b){
+      b.onclick=async function(){
+        b.disabled=true;
+        try{ await fetch("/plugins/agents/opencode/jobs/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:b.dataset.id})}); }catch(e){}
+        ocJobs();
+      };
+    });
+  }catch(e){box.textContent="读不到："+e;}
+}
+if($("ocackall"))$("ocackall").onclick=async()=>{
+  try{ await fetch("/plugins/agents/opencode/jobs/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}); }catch(e){}
+  ocJobs();
+};
+
 async function ocRuns(){
   const box=$("runs");
   try{
@@ -422,6 +514,7 @@ $("ocrun").onclick=ocrun;
 ocload();
 ocRuns();
 ocCatalog();
+ocJobs();
 function mdRender(src){
   const esc=(s)=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
   const inline=(t)=>esc(t)

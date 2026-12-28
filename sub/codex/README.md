@@ -66,3 +66,14 @@ $catalog.models | Where-Object { $_.visibility -eq 'list' } |
 1. 列「当前账号可用模型 + 推理档位」→ 答：`codex debug models` / App Server `model/list`
 2. 续线程 → 答：继续用 `thread.started` 拿 id + `codex exec resume <id>`；将来可 `thread/resume` → `turn/start`
 3. 列历史线程 → 答：App Server `thread/list`，带 `sourceKinds:["exec"]`（别的还有 `thread/read`、`thread/turns/list`）
+
+## 在跑 / 未验收
+
+派出去的活不再只是「等结果」：从派出到验收之间，状态记在 `data/jobs/<id>.json`。
+
+- `codex_run` 的回执里多一个 `job_id`（codex 就是 `run_id`），派出即记 `running`
+- `codex_status` 里多一个 `in_flight`：列还没收尾的；`stale: true` 表示超过派它时给的时限还没结束——进程没了、通知也丢了，那一条就在那儿挂着
+- `codex_ack` 标已验收：给 id 标一条，不给就把所有跑完待验收的都标掉
+- 插件页「运行」页有一块「在跑 / 未验收」，单条能标，底下能全标
+
+为什么落盘：插件 reload 会把内存里等着的那个句柄打断，子进程还在跑、结果照样落盘。有了台账，被叫醒之后（或心跳兜底时）一眼就知道哪条派出去还没收尾，不会因为通知丢了就一路干等。台账只记事实，验收仍然是人来做。

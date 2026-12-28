@@ -7,6 +7,7 @@ import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dshRun, dshStatus, normalizeDsh, writeDshPatch } from "./dsh.ts";
+import { makeJobs } from "../../shared/jobs.ts";
 import type { DshConfig as Config, DshPermission } from "./dsh.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -36,10 +37,10 @@ function runId(t: number): string {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${Math.random().toString(36).slice(2, 6)}`;
 }
 /** 记一条运行记录到 data/runs/<id>.json，只留最近 RUN_KEEP 条。记不上不影响这次结果。 */
-async function recordRun(prompt: string, r: any, started: number) {
+async function recordRun(prompt: string, r: any, started: number, id?: string) {
   const ended = Date.now();
   const rec: any = {
-    id: runId(started),
+    id: id || runId(started),
     started,
     ended,
     seconds: Number(((ended - started) / 1000).toFixed(1)),
@@ -67,6 +68,8 @@ async function listRuns(limit: number): Promise<any[]> {
   return out;
 }
 
+const ledger = makeJobs(join(DATA, "jobs"));
+
 const PERMS: DshPermission[] = ["read-only", "workspace-write", "danger-full-access"];
 
 export async function apply(ctx: Context) {
@@ -84,21 +87,29 @@ export async function apply(ctx: Context) {
   const doRun = async (prompt: string, opts: any) => {
     const live = await liveBegin("dsh", prompt);
     const t0 = Date.now();
+    const jobId = runId(t0);
     try {
       const cwd = typeof opts?.cwd === "string" && opts.cwd.trim() ? opts.cwd.trim() : (cfg.default_cwd || WORK);
       try { await mkdir(cwd, { recursive: true }); } catch { /* 目录建不了就交给 spawn 报错 */ }
       const patchFile = await writeDshPatch(cfg, DATA).catch(() => "");
       const t = Number(opts?.timeout_seconds);
+      const timeoutSeconds = t > 0 ? Math.min(3600, Math.floor(t)) : cfg.timeout_seconds;
+      // 派出即记账：这一条一直挂到验收为止，中途 reload / 掉通知都不丢。
+      await ledger.begin(jobId, prompt, cwd, timeoutSeconds);
       const r = await dshRun(cfg, {
         task: prompt,
         cwd,
         sessionId: typeof opts?.session_id === "string" && opts.session_id.trim() ? opts.session_id.trim() : undefined,
         permissionMode: PERMS.includes(opts?.permission_mode) ? opts.permission_mode : cfg.permission_mode,
-        timeoutSeconds: t > 0 ? Math.min(3600, Math.floor(t)) : cfg.timeout_seconds,
+        timeoutSeconds,
         patchFile: patchFile || undefined,
       });
-      await recordRun(prompt, r, t0);
-      return r;
+      await recordRun(prompt, r, t0, jobId);
+      await ledger.finish(jobId, r);
+      return { ...r, job_id: jobId };
+    } catch (error: any) {
+      await ledger.finish(jobId, { ok: false, seconds: Math.round((Date.now() - t0) / 100) / 10, error: error?.message ?? String(error) });
+      throw error;
     } finally {
       await liveEnd(live);
     }
@@ -114,7 +125,15 @@ export async function apply(ctx: Context) {
       await reload();
       const st = dshStatus(cfg);
       const runs = await listRuns(5);
-      return JSON.stringify({ ok: st.ok, ...st, recent: runs.map((r) => ({ id: r.id, ok: r.ok, seconds: r.seconds, prompt: r.prompt })) });
+      const now = Date.now();
+      const jobs = await ledger.list();
+      const inFlight = jobs.filter((j) => j.state !== "acked").map((j) => ledger.view(j, now));
+      return JSON.stringify({
+        ok: st.ok,
+        ...st,
+        in_flight: inFlight,
+        recent: runs.map((r) => ({ id: r.id, ok: r.ok, seconds: r.seconds, prompt: r.prompt })),
+      });
     },
   });
 
@@ -142,6 +161,50 @@ export async function apply(ctx: Context) {
     },
   });
 
+  ctx.tools.register({
+    name: "dsh_ack",
+    description:
+      "把 DSH 派活台账里已经验收的活标掉：给 id 标那一条，不给就把所有跑完待验收的都标掉。标完 dsh_status 的 in_flight 里就不再出现它们。",
+    schema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "要标的 job_id（dsh_run 返回的那个），省略则把所有 finished 的都标掉" },
+      },
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      const id = typeof args?.id === "string" && args.id.trim() ? args.id.trim() : "";
+      const done = await ledger.ack(id || undefined);
+      return JSON.stringify({ ok: true, acked: done, count: done.length });
+    },
+  });
+
+  ctx.web.api("/plugins/agents/dsh/jobs", async (_req: any, res: any) => {
+    const now = Date.now();
+    const jobs = await ledger.list();
+    const body = {
+      ok: true,
+      in_flight: jobs.filter((j) => j.state !== "acked").map((j) => ledger.view(j, now)),
+      items: jobs.slice(0, 12).map((j) => ledger.view(j, now)),
+    };
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  });
+
+  ctx.web.api("/plugins/agents/dsh/jobs/ack", async (req: any, res: any) => {
+    let id = "";
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.trim() ? JSON.parse(raw) : {};
+      id = typeof body?.id === "string" ? body.id.trim() : "";
+    } catch { /* 空 body 就是全标 */ }
+    const done = await ledger.ack(id || undefined);
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify({ ok: true, acked: done, count: done.length }));
+  });
+
   ctx.web.api("/plugins/agents/dsh/save", async (req: any, res: any) => {
     const reply = (code: number, body: any) => {
       res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -165,7 +228,12 @@ export async function apply(ctx: Context) {
     await reload();
     let body: any;
     try {
-      body = dshStatus(cfg);
+      const now = Date.now();
+      const jobs = await ledger.list();
+      body = {
+        ...dshStatus(cfg),
+        in_flight: jobs.filter((j) => j.state !== "acked").map((j) => ledger.view(j, now)),
+      };
     } catch (error: any) {
       body = { ok: false, error: error?.message ?? String(error) };
     }
@@ -272,6 +340,11 @@ details.md-raw summary{cursor:pointer;font-size:12px;opacity:.7}
     <button id="dsrun" type="button">发</button>
     <div id="dsout" class="hint" style="white-space:pre-wrap"></div>
   </fieldset>
+  <fieldset><legend>在跑 / 未验收</legend>
+    <p class="hint">派出即登记：在跑 → 待验收 → 标过才消失，跨 reload 也在。超过派它时给的时限还没结束的，标「可能挂了」。</p>
+    <div id="jobs" class="hint">读取中…</div>
+    <button id="dsackall" type="button">全部标已验收</button>
+  </fieldset>
   <fieldset><legend>最近几次</legend>
     <div id="runs" class="hint">读取中…</div>
   </fieldset>
@@ -366,7 +439,7 @@ async function dsrun(){
     if(j.sessionId)$("dssess").value=j.sessionId;
   }catch(e){dsshow("失败："+e);}
   finally{b.disabled=false;}
-  dsload(); dsRuns();
+  dsload(); dsRuns(); dsJobs();
 }
 async function dsRuns(){
   const box=$("runs");
@@ -378,11 +451,37 @@ async function dsRuns(){
     box.innerHTML=j.items.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+(x.ok?"完成":"失败")+' · '+x.seconds+' 秒'+(x.session_id?' · 会话 '+esc(String(x.session_id).slice(0,18))+' <button type="button" class="dssesspick" data-sid="'+esc(String(x.session_id))+'">用这条续聊</button>':"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'+(x.text?'<div style="margin-top:4px">'+esc(String(x.text).slice(0,300))+'</div>':"")+(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,300))+'</div>':"")+'</div>').join("");
   }catch(e){box.textContent="读取失败："+e;}
 }
+async function dsJobs(){
+  const box=$("jobs");
+  try{
+    const r=await fetch("/plugins/agents/dsh/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    const j=await r.json();
+    const list=j.in_flight||[];
+    if(!list.length){box.textContent="没有在跑的，也没有待验收的。";return;}
+    box.innerHTML=list.map(x=>'<div style="border-bottom:1px solid #eee;padding:8px 0"><b>'+esc(x.id)+'</b> · '+({running:"在跑",finished:"待验收"}[x.state]||x.state)
+      +(x.stale?' · <span style="color:#c00">可能挂了</span>':"")+(x.state==="finished"&&x.ok===false?' · <span style="color:#c00">失败</span>':"")
+      +(x.seconds!=null?' · '+x.seconds+' 秒':"")+'<div style="color:#666;margin-top:4px">'+esc(String(x.prompt||"").slice(0,120))+'</div>'
+      +(x.error?'<div style="color:#c00;margin-top:4px">'+esc(String(x.error).slice(0,200))+'</div>':"")
+      +(x.state==="finished"?' <button type="button" class="dsack" data-id="'+esc(x.id)+'">标已验收</button>':"")+'</div>').join("");
+    box.querySelectorAll(".dsack").forEach(b=>b.onclick=async()=>{
+      b.disabled=true;
+      try{ await fetch("/plugins/agents/dsh/jobs/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:b.dataset.id})}); }
+      catch(e){ msg("标失败："+e,"#c00"); }
+      dsJobs();
+    });
+  }catch(e){box.textContent="读取失败："+e;}
+}
+$("dsackall").onclick=async()=>{
+  try{ await fetch("/plugins/agents/dsh/jobs/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}); msg("已标"); }
+  catch(e){ msg("标失败："+e,"#c00"); }
+  dsJobs();
+};
 document.querySelectorAll(".dssesspick").forEach(b=>b.onclick=()=>{$("dssess").value=b.dataset.sid;dsshow("已填会话 id，直接点「发」就接着聊");});
 $("dscheck").onclick=dsload;
 $("dsrun").onclick=dsrun;
 dsload();
 dsRuns();
+dsJobs();
 function mdRender(src){
   const esc=(s)=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
   const inline=(t)=>esc(t)
