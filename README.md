@@ -2,6 +2,38 @@
 
 在「插件管理 → 无头代理」选择子插件。父插件只负责分组。各子插件独立启停，设置保存到各自的 `sub/<名称>/data/config.json`。
 
+## 三分钟上手
+
+不想看后面那一堆细节，照着这四步就能派出第一句话：
+
+1. **装插件**：插件管理里找到「无头代理」，装上。装完会看到它和六个子插件。
+2. **确认那款软件本机已经装好**（见下表）。插件不下载、不更新它们，只负责找、起、收、读结果。
+3. **打开子插件页 → 「运行」页签 → 写一句话 → 发送**。回答在下面，「最近几次」能翻旧账、也能接着那条聊。
+4. **要它改文件，得多设两处**：设置页把 `sandbox` 改成 `workspace-write`（默认只读，改不动），「基础目录」换成干净的空目录（别指到有 `AGENTS.md` 的仓库，见「坑」第 3 条）。
+
+| 子插件 | 需要先装什么 | 能跨机用吗 |
+|---|---|---|
+| codex | Codex 桌面版（Microsoft Store） | 只能本机 |
+| dsh | DeepSeek Harness 桌面版 | 只能本机 |
+| antigravity | Antigravity（用带 proxy 的那份快捷方式起） | 只能本机 |
+| opencode | OpenCode Desktop，或自己跑 `opencode serve` | 本机或局域网 |
+| marvis | 腾讯 Marvis | 本机或局域网 |
+| workbuddy | 腾讯 CodeBuddy CLI | 本机或局域网 |
+
+没装、没配都不用慌：`agents_status` 会自己报「未安装 / 未配置」，装好再回来看。
+
+## 几个词先说清
+
+| 词 | 意思 |
+|---|---|
+| 无头 | 不弹窗、不抢焦点、不用你盯着。派一句话进去，它在后台干完把结果留下 |
+| 派活 | 把一句话任务交给某个代理去做 |
+| 在跑 / 待验收 | 「在跑」= 派出去了还没回来；「待验收」= 回来了，但还没人确认过结果 |
+| 收尾唤醒 | 跑完（或失败）时主动通知一下「自我唤醒」插件，让那边开一轮来看结果 |
+| 分页 | 「自我唤醒」里的一套设置，一套就是一个分页，各有各的间隔和唤醒内容 |
+
+> 只在自家电脑上用一个代理的话，下面这节（跨平台 / 局域网部署）可以先跳过，直接看后面的具体某一家。
+
 本仓库支持 **Windows / Linux / macOS**：进程查找、进程树结束、日志/配置/安装目录探测都按平台分别处理（共享代码在 `shared/platform.ts`）。Windows 上的桌面应用默认路径继续可用；Linux / macOS 会自动查 PATH 与常见目录，也可以在设置页手填路径。
 
 **局域网 / Docker 部署**：适合部署在内网 Docker（如 NAS 上的 WhaleLife 容器）的通道有：
@@ -161,10 +193,10 @@ codex_read { thread_id: "…", turns: 5, all: true } → 5 轮，该轮每条问
 
 ## 派活时的分工（进阶）
 
-任务单照 `C:\Users\SmallSlimeSmile\Desktop\Patch\给前辈-任务单模板.md` 那份填。前一节按具体任务写，后面那节「默认条款」每份都适用，不用重复：
+自己派活派得多了，最好备一份任务单模板：前半写这次具体要干什么，后半写每次都不变的那几条「默认条款」，不用重复抄。要有这么一份，下面几条可以直接放进默认条款：
 
 - **顺手修**：错字、判据写反、边界差一、测试断言形同虚设、异常吞掉没留原因这类，它直接改，改完在结论里说清哪几处、以及「不改会怎样」。要动数据结构、服务端、或牵动别的插件的，只报不改。
-- **改哪儿**：只改任务单点名的目录。不碰日常版安装目录 `K:\WhaleLife\whalelife`、不碰上游 `K:\WhaleLifeUpstream`、不碰宿主 `core/` 里跟这件事无关的文件。不改版本号、不打包、不发版、不推远端。
+- **改哪儿**：只改任务单点名的目录。不碰宿主本体、不碰上游代码、不碰跟这件事无关的文件。不改版本号、不打包、不发版、不推远端。
 - **自证**：改完真跑测试并把数字写进结论；只在读代码没跑起来的，要写明「静态审查，行为未验证」。
 
 sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `read-only`。
@@ -186,12 +218,11 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 codex 另有自己的一套：它记 pid，醒来时比对进程创建时间，判定「已结束但没记上」就补收尾（`reconciled`）。
 
 ## 版本
-
 - 0.6.7 — 失败路径：收尾与叫醒拆成 `shared/finish.ts` 的 `settle()`，六家统一「记台账 + 按需发唤醒」，并把发没发出去记进台账（`notified: sent / sent-unaccepted / failed / agent-side / off / skipped`）。规则：codex / opencode / workbuddy 成功失败都发；dsh / marvis / antigravity 成功交给它们自己的收尾钩子，插件只补**失败和超时**这一半（那一路它们发不出来）。补记（`reconciled`）现在也会叫一声（`source=<agent>-stale`），不再只能靠人发现。`wakeNotify` 收到但没投递（分页关着）单独记 `sent-unaccepted` 并告警
+- 0.6.6 — 醒来后补记：`shared/reconcile.ts`，五家启动时把 reload / 休眠留下的孤儿 `running` 按时限补记成 `finished`（`reconciled:true`，页面标「补记」），只动台账不碰进程；顺手修 dsh 的 `ledger.begin` 参数错位（cwd / timeout 之前根本没记进去）和 antigravity 结果类型缺 `timedOut`
 - 0.6.5 — codex 额度那一行改成显示**剩余**（`额度 5h 剩 82% · 7d 剩 86% · plus`），原来显示的是已用百分比，反着看不直观；只动 `shared/quota.ts` 的 `rate_limits` 分支与文档示例，其余五家不受影响
 - 0.6.4 — 六个 `xxx_status` 合并成一个 `agents_status`（父插件注册：省 `agent` 给六家摘要，给 `agent` 返回那一家详细，内部懒加载各家模块）；各家的状态细节挪到自己的 `POST /plugins/agents/<name>/status`；十二条工具描述压缩。
 - 0.6.3 — 六个 `xxx_ack` 合并成一个 `agents_ack`（父插件注册，`{"agent":"codex|dsh|…","id":"…"}`，省 agent 就六家一起、省 id 就把待验收全标掉）；各子插件不再各占一个工具位，页面按钮仍走各自的 HTTP 端点
-- 0.6.6 — 醒来后补记：`shared/reconcile.ts`，五家启动时把 reload / 休眠留下的孤儿 `running` 按时限补记成 `finished`（`reconciled:true`，页面标「补记」），只动台账不碰进程；顺手修 dsh 的 `ledger.begin` 参数错位（cwd / timeout 之前根本没记进去）和 antigravity 结果类型缺 `timedOut`
 - 0.6.0 — 派出即记账：六个子插件共用 `shared/jobs.ts`（`running` / `finished` / `acked`，落盘在各自 `data/jobs/`），`xxx_run` 回执带 `job_id`、`xxx_status` 带 `in_flight`、新增 `xxx_ack` 与页面「在跑 / 未验收」块（超时没回来的标 `stale`）；收尾唤醒统一走 `shared/notify.ts`（codex 成功发 `codex`、失败发 `codex-fail`）；各子插件 README 补这一节，与「自我唤醒」互相推荐
 - 0.5.2 — 总览页显示各代理的额度 / 积分（codex 的 rate_limits、marvis 的 wallet、workbuddy 的 buddy-credits）
 - 0.5.1 — 新增「额外可写目录」（workspace-write 下给 `cwd` 之外的目录当可写根）；`marvis_run` / 设置页「任务时间上限」300 → 540 秒（宿主插件调用默认 600 秒就切，故封顶 540）
