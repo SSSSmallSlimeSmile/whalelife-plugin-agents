@@ -13,11 +13,11 @@
  *     antigravity Stop hook），成功那条它们会发；**失败和超时它们发不出来**（那一路根本不结束），
  *     所以插件只补这一半。宁可漏一次成功通知，也不要在同一次跑上叫醒两遍。
  *
- * 台账里记一笔 notified（sent / failed / skipped），这样「通知丢了」不再是看不见的事：
+ * 台账里记一笔 notified（sent / failed / skipped / no-target），这样「通知丢了」不再是看不见的事：
  * 醒来查 jobs 就知道这条到底叫过没有，叫失败也不用猜。
  */
 
-import { shouldNotifyWake, wakeNotify, wakePort } from "./notify.ts";
+import { hostWeb, shouldNotifyWake, wakeNotify, wakePort } from "./notify.ts";
 import type { JobsBoard } from "./jobs.ts";
 
 export type SettleOpts = {
@@ -41,7 +41,20 @@ export type SettleOpts = {
 export async function notifyJob(ledger: JobsBoard, id: string, opts: SettleOpts): Promise<void> {
   const cur = await ledger.read(id);
   if (cur?.notified) return;
-  const result = await wakeNotify({ source: opts.source ?? opts.agent, id, port: opts.port ?? wakePort(opts.cfg) });
+  const port = opts.port ?? wakePort(opts.cfg);
+  if (!port) {
+    // 认不出本实例的宿主端口：不发。往默认端口猜会打到另一个实例上（#191）。
+    await ledger.note(id, { notified: "no-target" });
+    opts.logger?.warn?.(`${opts.label ?? opts.agent}：${id} 认不出本实例宿主端口，跳过唤醒（结果留在台账里）`);
+    return;
+  }
+  const host = hostWeb();
+  const result = await wakeNotify({
+    source: opts.source ?? opts.agent,
+    id,
+    port,
+    password: host && host.port === port ? host.password : "",
+  });
   await ledger.note(id, result.ok
     ? { notified: result.accepted === false ? "sent-unaccepted" : "sent" }
     : { notified: "failed", notify_error: result.error });

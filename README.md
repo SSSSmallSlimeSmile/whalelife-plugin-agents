@@ -87,7 +87,7 @@
 这里只管**派活、收结果**。异步跑完怎么叫醒（把一轮排进会话），交给 [whalelife-plugin-wake](https://github.com/SSSSmallSlimeSmile/whalelife-plugin-wake)（自诊 `selfcare` 的子插件）。
 
 - 收尾通知的形状：子插件或 agent 自己写的收尾脚本，POST 一次 `http://<宿主>:<端口>/plugins/selfcare/wake/fire`，带上 `source`（哪个代理）、`id`、`profile`（哪个分页）；唤醒插件按分页把一轮投进会话。
-- Codex 设置里的「收尾唤醒」默认开启（`notify_wake`）。成功用 `codex`，启动报错或非零退出用 `codex-fail`，手动停止不发。插件通过 `shared/notify.ts` 用空密码登录本机宿主（网关上游端口，默认 9270），带运行 ID 唤醒 `receipt` 分页。建议移除 Codex 自己的 `notify` 中对旧唤醒脚本的调用，避免成功时重复发送。
+- Codex 设置里的「收尾唤醒」默认开启（`notify_wake`）。成功用 `codex`，启动报错或非零退出用 `codex-fail`，手动停止不发。插件通过 `shared/notify.ts` 登录**本实例**宿主，带运行 ID 唤醒 `receipt` 分页。端口只认能确认的：设置里的 `wake_port` → 环境变量 `WHALE_UPSTREAM_PORT` → 本实例宿主 `config/config.json` 的 `web.port`（密码也读同处）；都认不出来就**跳过通知**（台账记 `notified: no-target`），不会往 9270 猜——默认端口上可能是另一个实例。建议移除 Codex 自己的 `notify` 中对旧唤醒脚本的调用，避免成功时重复发送。
 - 四个同步的子插件（dsh / opencode / workbuddy / antigravity）结果直接回到调用方那一轮，不需要叫醒。要叫醒的是异步的（codex、marvis）。
 - 没装唤醒插件也能用，只是没人叫醒——结果自己用 `agents_status` / `codex_tail` 去读。
 
@@ -243,6 +243,7 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 codex 另有自己的一套：它记 pid，醒来时比对进程创建时间，判定「已结束但没记上」就补收尾（`reconciled`）。
 
 ## 版本
+- 0.6.10 — 收尾通知只发给**能确认是本实例**的宿主（#191）：`wakePort()` 去掉了「最后回退 9270」的兜底，改成 配置 `wake_port` → 环境变量 `WHALE_UPSTREAM_PORT` → 本实例宿主 `config/config.json` 的 `web.port`；一条都认不出就跳过通知、台账记 `notified: no-target`，结果照常留在台账里。登录用的密码也读同一份 config（原来写死空密码）。修的是：实例 A 用非默认端口、没设 `WHALE_UPSTREAM_PORT` 时，收尾通知会落到默认端口的另一个实例 B 上、把 B 的会话叫醒一轮
 - 0.6.9 — 按主仓《插件打包规范》《投稿前自测提示词》整理投稿材料：README 补「安装」「兼容范围」「闲置休眠」三节（原来只有功能介绍，外人不知道从哪装、要什么宿主、休眠会不会丢活）；仓库补 `LICENSE` / `LICENSE-ADDITIONAL`；改为用干净发行目录、按主仓 `tools/build-community-package.mjs --from-dir` 打包，开发用的 `scripts/` 与 `.github/` 不再进包。代码逻辑无改动
 - 0.6.8 — 只重打包，代码无改动：前面几版改的是仓库里的 README（「三分钟上手」「几个词先说清」、版本列表顺序、去掉本机私有路径），但那些改动没进 0.6.7 的包，装包的人看到的是旧说明。这一版把它们打进包里
 - 0.6.7 — 失败路径：收尾与叫醒拆成 `shared/finish.ts` 的 `settle()`，六家统一「记台账 + 按需发唤醒」，并把发没发出去记进台账（`notified: sent / sent-unaccepted / failed / agent-side / off / skipped`）。规则：codex / opencode / workbuddy 成功失败都发；dsh / marvis / antigravity 成功交给它们自己的收尾钩子，插件只补**失败和超时**这一半（那一路它们发不出来）。补记（`reconciled`）现在也会叫一声（`source=<agent>-stale`），不再只能靠人发现。`wakeNotify` 收到但没投递（分页关着）单独记 `sent-unaccepted` 并告警

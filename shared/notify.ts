@@ -3,16 +3,37 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-type WakeOptions = { source: string; id?: string; profile?: string; port?: number };
+type WakeOptions = { source: string; id?: string; profile?: string; port?: number; password?: string };
 type WakeResult = { ok: true; accepted?: boolean } | { ok: false; error: string };
+
+/** 本实例宿主目录（plugins/agents/shared → 上三级）。 */
+const HOST_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+
+/** 读本实例宿主 config/config.json 里的 web.port / password；读不到就 null，**不猜端口**。 */
+export function hostWeb(): { port: number; password: string } | null {
+  try {
+    const raw = readFileSync(join(HOST_ROOT, "config", "config.json"), "utf8").replace(/^\uFEFF/, "");
+    const c = JSON.parse(raw);
+    const port = Number(c?.web?.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { port, password: String(c?.web?.password ?? "") };
+  } catch {
+    return null;
+  }
+}
 
 /** 登录和投递共用一个超时。只投一次，由调用方按运行记录记日志。 */
 export async function wakeNotify(options: WakeOptions): Promise<WakeResult> {
   let stage = "登录";
   try {
-    const { source, id = randomUUID(), profile = "receipt", port = 9270 } = options;
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("宿主端口无效");
+    const { source, id = randomUUID(), profile = "receipt", port, password = "" } = options;
+    if (!Number.isInteger(port) || (port as number) < 1 || (port as number) > 65535) {
+      throw new Error("认不出本实例的宿主端口");
+    }
     const base = `http://127.0.0.1:${port}`;
     const signal = AbortSignal.timeout(3500);
     const post = (path: string, body: object, cookie?: string) => fetch(base + path, {
@@ -23,7 +44,7 @@ export async function wakeNotify(options: WakeOptions): Promise<WakeResult> {
       signal,
     });
 
-    const login = await post("/api/login", { password: "" });
+    const login = await post("/api/login", { password });
     await login.body?.cancel();
     if (!login.ok) throw new Error(`HTTP ${login.status}`);
     const cookie = login.headers.get("set-cookie")?.split(";", 1)[0];
@@ -43,13 +64,16 @@ export async function wakeNotify(options: WakeOptions): Promise<WakeResult> {
   }
 }
 
-/** 宿主端口：配置里写了就用，其次环境变量，最后 9270（本机默认）。 */
-export function wakePort(cfg?: any): number {
+/**
+ * 宿主端口：配置里写了就用，其次环境变量（用户显式指定），再读本实例宿主自己的 config/config.json。
+ * 都拿不到就返回 null —— 调用方应当**跳过通知**，不往默认端口猜，免得打到另一个实例上。
+ */
+export function wakePort(cfg?: any): number | null {
   const fromCfg = Number(cfg?.wake_port);
   if (Number.isInteger(fromCfg) && fromCfg >= 1 && fromCfg <= 65535) return fromCfg;
   const fromEnv = Number(process.env.WHALE_UPSTREAM_PORT);
   if (Number.isInteger(fromEnv) && fromEnv >= 1 && fromEnv <= 65535) return fromEnv;
-  return 9270;
+  return hostWeb()?.port ?? null;
 }
 
 /** 收尾唤醒的总开关；没写这一项就当作开着（老配置不该因为缺字段而闭嘴）。 */
