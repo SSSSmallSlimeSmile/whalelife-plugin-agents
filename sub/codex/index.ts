@@ -35,7 +35,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { IS_MAC, IS_WINDOWS, executableFile, findExecutable, isAlive, killTree, manualKillHint, procInfo } from "../../shared/platform.ts";
 import { writeQuota } from "../../shared/quota.ts";
-import { wakeNotify } from "../../shared/notify.ts";
+import { settle } from "../../shared/finish.ts";
 import { makeJobs } from "../../shared/jobs.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -618,14 +618,9 @@ export async function apply(ctx: Context) {
       try { await writeMeta(dir, meta); } catch { /* 写不上也不能抛 */ }
       if (meta.thread_id) void recordQuota(meta.thread_id);
       alive.delete(id);
-      await ledger.finish(id, { ok: code === 0 && !spawnError && !meta.killed }, { stderr: meta.stderr_tail || undefined });
+      // 台账 + 叫醒一起做：通知发没发出去也记在台账里（成功也一样发，codex 那侧的 config.toml 钩子已经撤了）。
+      await settle(ledger, id, { ok: code === 0 && !spawnError && !meta.killed }, { stderr: meta.stderr_tail || undefined }, { agent: "codex", cfg, logger: ctx.logger, label: "无头 Codex", always: true, skipNotify: meta.killed, port: cfg.gateway_upstream_port });
       ctx.logger.info(`无头 Codex：${id} ${spawnError ? "起不来" : "结束"} exit=${code}`);
-      if (cfg.notify_wake && !meta.killed) {
-        const source = code === 0 && !spawnError ? "codex" : "codex-fail";
-        void wakeNotify({ source, id, port: cfg.gateway_upstream_port }).then((result) => {
-          if (!result.ok) ctx.logger.warn(`无头 Codex：${id} ${source} ${result.error}`);
-        });
-      }
       try { await prune(cfg.keep_runs); } catch { /* 裁剪失败不影响 */ }
     };
 

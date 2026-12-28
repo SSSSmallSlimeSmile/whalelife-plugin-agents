@@ -26,6 +26,8 @@ export type JobsBoard = {
   read(id: string): Promise<any>;
   list(): Promise<any[]>;
   ack(id?: string): Promise<string[]>;
+  /** 给已经在台账里的一条补记几笔（例如通知发出去没有），不新建、不改状态。 */
+  note(id: string, patch: Record<string, any>): Promise<void>;
   /** 还没验收的（running + finished），新的在前。 */
   inFlight(now?: number): Promise<any[]>;
   view(j: any, now?: number): any;
@@ -114,6 +116,13 @@ export function makeJobs(dir: string, keep = DEFAULT_KEEP): JobsBoard {
     await trim();
   }
 
+  /** 补记：只给已经在台账里的那条加字段，不新建、不改状态。 */
+  async function note(id: string, patch: Record<string, any>) {
+    const prev = await read(id);
+    if (!prev?.id) return;
+    await write({ ...prev, ...patch });
+  }
+
   /** 标已验收：给 id 就标那一条，不给就把所有 finished 的标掉。 */
   async function ack(id?: string): Promise<string[]> {
     const done: string[] = [];
@@ -154,6 +163,7 @@ export function makeJobs(dir: string, keep = DEFAULT_KEEP): JobsBoard {
     read,
     list,
     ack,
+    note,
     view,
     inFlight: async (now = Date.now()) => (await list()).filter((j) => j.state !== "acked").map((j) => view(j, now)),
   };

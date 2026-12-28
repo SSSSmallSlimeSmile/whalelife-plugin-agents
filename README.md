@@ -187,6 +187,7 @@ codex 另有自己的一套：它记 pid，醒来时比对进程创建时间，�
 
 ## 版本
 
+- 0.6.7 — 失败路径：收尾与叫醒拆成 `shared/finish.ts` 的 `settle()`，六家统一「记台账 + 按需发唤醒」，并把发没发出去记进台账（`notified: sent / sent-unaccepted / failed / agent-side / off / skipped`）。规则：codex / opencode / workbuddy 成功失败都发；dsh / marvis / antigravity 成功交给它们自己的收尾钩子，插件只补**失败和超时**这一半（那一路它们发不出来）。补记（`reconciled`）现在也会叫一声（`source=<agent>-stale`），不再只能靠人发现。`wakeNotify` 收到但没投递（分页关着）单独记 `sent-unaccepted` 并告警
 - 0.6.5 — codex 额度那一行改成显示**剩余**（`额度 5h 剩 82% · 7d 剩 86% · plus`），原来显示的是已用百分比，反着看不直观；只动 `shared/quota.ts` 的 `rate_limits` 分支与文档示例，其余五家不受影响
 - 0.6.4 — 六个 `xxx_status` 合并成一个 `agents_status`（父插件注册：省 `agent` 给六家摘要，给 `agent` 返回那一家详细，内部懒加载各家模块）；各家的状态细节挪到自己的 `POST /plugins/agents/<name>/status`；十二条工具描述压缩。
 - 0.6.3 — 六个 `xxx_ack` 合并成一个 `agents_ack`（父插件注册，`{"agent":"codex|dsh|…","id":"…"}`，省 agent 就六家一起、省 id 就把待验收全标掉）；各子插件不再各占一个工具位，页面按钮仍走各自的 HTTP 端点

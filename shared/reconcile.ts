@@ -30,6 +30,8 @@ export type ReconcileOpts = {
   logger?: { info?: (m: string) => void };
   /** 台账里没写 timeout_seconds 时用这个（秒） */
   defaultTimeout?: number;
+  /** 补记完叫一声（唤醒里 source 用 xxx-stale）；发不出去不影响补记 */
+  onSettled?: (id: string) => void | Promise<void>;
   /** 「真结果可能在哪儿」的一句提示，接在补记的 error 后面 */
   where?: string;
 };
@@ -52,6 +54,7 @@ export function reconcileJobs(opts: ReconcileOpts): void {
       { reconciled: true },
     );
     opts.logger?.info?.(`${label}：${id} 醒来后补记收尾（超过时限仍无收尾）`);
+    try { await opts.onSettled?.(id); } catch { /* 叫不起来不影响补记 */ }
   };
 
   const check = async () => {

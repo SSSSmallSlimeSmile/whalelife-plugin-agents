@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { normalizeOpenCode as normalize, opencodeCatalog, opencodeRun, opencodeStatus } from "./opencode.ts";
 import type { OpenCodeConfig as Config } from "./opencode.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { notifyJob, settle } from "../../shared/finish.ts";
 import { reconcileJobs } from "../../shared/reconcile.ts";
 import { refreshOpenCodeQuota } from "./quota.ts";
 
@@ -81,7 +82,7 @@ export async function apply(ctx: Context) {
   };
   await reload();
   // 上一任 worker 没来得及收尾的 running：醒来按时限补记（只写台账，不碰进程）。
-  reconcileJobs({ ledger, label: "无头 OpenCode", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds });
+  reconcileJobs({ ledger, label: "无头 OpenCode", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds, onSettled: (id) => notifyJob(ledger, id, { agent: "opencode-stale", cfg, logger: ctx.logger, label: "无头 OpenCode 补记" }) });
   await mkdir(WORK, { recursive: true });
 
   const doRun = async (prompt: string, opts: any) => {
@@ -106,10 +107,10 @@ export async function apply(ctx: Context) {
         timeoutSeconds: t > 0 ? Math.min(3600, Math.floor(t)) : cfg.timeout_seconds,
       });
       await recordRun(prompt, r, t0);
-      await ledger.finish(jobId, r, { session_id: (r as any)?.session_id });
+      await settle(ledger, jobId, r, { session_id: (r as any)?.session_id }, { agent: "opencode", cfg, logger: ctx.logger, label: "无头 OpenCode", always: true });
       return { ...(r as any), job_id: jobId };
     } catch (error: any) {
-      await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
+      await settle(ledger, jobId, { ok: false, error: error?.message ?? String(error) }, {}, { agent: "opencode", cfg, logger: ctx.logger, label: "无头 OpenCode", always: true });
       throw error;
     } finally {
       await liveEnd(live);

@@ -42,3 +42,17 @@ export async function wakeNotify(options: WakeOptions): Promise<WakeResult> {
     return { ok: false, error: `${stage}失败：${error instanceof Error ? error.message : String(error)}` };
   }
 }
+
+/** 宿主端口：配置里写了就用，其次环境变量，最后 9270（本机默认）。 */
+export function wakePort(cfg?: any): number {
+  const fromCfg = Number(cfg?.wake_port);
+  if (Number.isInteger(fromCfg) && fromCfg >= 1 && fromCfg <= 65535) return fromCfg;
+  const fromEnv = Number(process.env.WHALE_UPSTREAM_PORT);
+  if (Number.isInteger(fromEnv) && fromEnv >= 1 && fromEnv <= 65535) return fromEnv;
+  return 9270;
+}
+
+/** 收尾唤醒的总开关；没写这一项就当作开着（老配置不该因为缺字段而闭嘴）。 */
+export function shouldNotifyWake(cfg: any): boolean {
+  return cfg?.notify_wake !== false;
+}

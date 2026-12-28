@@ -10,6 +10,7 @@ import { marvisAsk, marvisStatus, listConversations, normalizeMarvis as normaliz
 import type { MarvisConfig as Config } from "./marvis.ts";
 import { writeQuota } from "../../shared/quota.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { notifyJob, settle } from "../../shared/finish.ts";
 import { reconcileJobs } from "../../shared/reconcile.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -98,7 +99,7 @@ export async function apply(ctx: Context) {
   };
   await reload();
   // 上一任 worker 没来得及收尾的 running：醒来按时限补记（只写台账，不碰进程）。
-  reconcileJobs({ ledger, label: "无头 Marvis", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds });
+  reconcileJobs({ ledger, label: "无头 Marvis", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds, onSettled: (id) => notifyJob(ledger, id, { agent: "marvis-stale", cfg, logger: ctx.logger, label: "无头 Marvis 补记" }) });
 
   ctx.tools.register({
     name: "marvis_run",
@@ -135,14 +136,14 @@ export async function apply(ctx: Context) {
       try {
         const r = await marvisAsk(use, prompt);
         await recordRun(prompt, r, t0, jobId);
-        await ledger.finish(jobId, r, { conversation_id: r?.conversation_id });
+        await settle(ledger, jobId, r, { conversation_id: r?.conversation_id }, { agent: "marvis", cfg, logger: ctx.logger, label: "无头 Marvis" });
         if (r.ok && r.version && r.version !== cfg.version_seen) {
           cfg = { ...cfg, version_seen: r.version };
           try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
         }
         return JSON.stringify({ ...r, job_id: jobId });
       } catch (error: any) {
-        await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
+        await settle(ledger, jobId, { ok: false, error: error?.message ?? String(error) }, {}, { agent: "marvis", cfg, logger: ctx.logger, label: "无头 Marvis" });
         throw error;
       } finally { await liveEnd(live); }
     },
@@ -233,9 +234,9 @@ export async function apply(ctx: Context) {
       try {
         r = await marvisAsk(use, prompt);
         await recordRun(prompt, r, t0, jobId);
-        await ledger.finish(jobId, r, { conversation_id: r?.conversation_id });
+        await settle(ledger, jobId, r, { conversation_id: r?.conversation_id }, { agent: "marvis", cfg, logger: ctx.logger, label: "无头 Marvis" });
       } catch (error: any) {
-        await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
+        await settle(ledger, jobId, { ok: false, error: error?.message ?? String(error) }, {}, { agent: "marvis", cfg, logger: ctx.logger, label: "无头 Marvis" });
         throw error;
       }
       if (r.ok && r.version && r.version !== cfg.version_seen) {

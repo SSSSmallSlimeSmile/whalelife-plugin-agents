@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { antigravityAsk, antigravityStatus, normalizeAntigravity as normalize } from "./antigravity.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { notifyJob, settle } from "../../shared/finish.ts";
 import { reconcileJobs } from "../../shared/reconcile.ts";
 import { recordAntigravityQuota } from "./quota.ts";
 import type { AntigravityConfig as Config } from "./antigravity.ts";
@@ -83,7 +84,7 @@ export async function apply(ctx: Context) {
   };
   await reload();
   // 上一任 worker 没来得及收尾的 running：醒来按时限补记（只写台账，不碰进程）。
-  reconcileJobs({ ledger, label: "无头 Antigravity", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds });
+  reconcileJobs({ ledger, label: "无头 Antigravity", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds, onSettled: (id) => notifyJob(ledger, id, { agent: "antigravity-stale", cfg, logger: ctx.logger, label: "无头 Antigravity 补记" }) });
 
   async function ask(prompt: string, args: any) {
     const use: Config = { ...cfg };
@@ -99,7 +100,7 @@ export async function apply(ctx: Context) {
     try {
       const r = await antigravityAsk(use, prompt, sessionId ? { sessionId } : undefined);
       await recordRun(prompt, r, t0, jobId);
-      await ledger.finish(jobId, r, { conversation_id: r?.conversation_id, session_id: r?.conversation_id });
+      await settle(ledger, jobId, r, { conversation_id: r?.conversation_id, session_id: r?.conversation_id }, { agent: "antigravity", cfg, logger: ctx.logger, label: "无头 Antigravity" });
       if (r.ok && r.version && r.version !== cfg.version_seen) {
         cfg = { ...cfg, version_seen: r.version };
         try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
@@ -107,7 +108,7 @@ export async function apply(ctx: Context) {
       void recordAntigravityQuota(DATA);
       return { ...r, job_id: jobId };
     } catch (error: any) {
-      await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
+      await settle(ledger, jobId, { ok: false, error: error?.message ?? String(error) }, {}, { agent: "antigravity", cfg, logger: ctx.logger, label: "无头 Antigravity" });
       throw error;
     } finally { await liveEnd(live); }
   }

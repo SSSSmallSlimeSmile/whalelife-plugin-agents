@@ -11,6 +11,7 @@ import type { WorkBuddyConfig as Config } from "./workbuddy.ts";
 import { workbuddyServeStart, workbuddyServeStatus, workbuddyServeStop, workbuddyWebUiBuilt } from "./workbuddy-serve.ts";
 import { workbuddyAcpRun, workbuddyAcpSessions, workbuddyAcpReady } from "./workbuddy-acp.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { notifyJob, settle } from "../../shared/finish.ts";
 import { reconcileJobs } from "../../shared/reconcile.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -101,7 +102,7 @@ export async function apply(ctx: Context) {
   };
   await reload();
   // 上一任 worker 没来得及收尾的 running：醒来按时限补记（只写台账，不碰进程）。
-  reconcileJobs({ ledger, label: "无头 WorkBuddy", logger: ctx.logger });
+  reconcileJobs({ ledger, label: "无头 WorkBuddy", logger: ctx.logger, onSettled: (id) => notifyJob(ledger, id, { agent: "workbuddy-stale", cfg, logger: ctx.logger, label: "无头 WorkBuddy 补记" }) });
 
   ctx.tools.register({
     name: "workbuddy_run",
@@ -129,14 +130,14 @@ export async function apply(ctx: Context) {
       try {
         const r: any = await workbuddyRun(cfg, prompt, sessionId);
         await recordRun(prompt, r, t0);
-        await ledger.finish(jobId, r, { session_id: r?.session_id });
+        await settle(ledger, jobId, r, { session_id: r?.session_id }, { agent: "workbuddy", cfg, logger: ctx.logger, label: "无头 WorkBuddy", always: true });
         if (r.ok && r.version && r.version !== cfg.version_seen) {
           cfg = { ...cfg, version_seen: r.version };
           try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响 */ }
         }
         return JSON.stringify({ ...r, job_id: jobId });
       } catch (error: any) {
-        await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
+        await settle(ledger, jobId, { ok: false, error: error?.message ?? String(error) }, {}, { agent: "workbuddy", cfg, logger: ctx.logger, label: "无头 WorkBuddy", always: true });
         throw error;
       } finally { await liveEnd(live); }
     },
@@ -231,11 +232,11 @@ export async function apply(ctx: Context) {
         try {
           r = await workbuddyRun(cfg, prompt, sid);
         } catch (error: any) {
-          await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
+          await settle(ledger, jobId, { ok: false, error: error?.message ?? String(error) }, {}, { agent: "workbuddy", cfg, logger: ctx.logger, label: "无头 WorkBuddy", always: true });
           throw error;
         } finally { await liveEnd(live); }
         await recordRun(prompt, r, t0);
-        await ledger.finish(jobId, r, { session_id: r?.session_id });
+        await settle(ledger, jobId, r, { session_id: r?.session_id }, { agent: "workbuddy", cfg, logger: ctx.logger, label: "无头 WorkBuddy", always: true });
         if (r.ok && r.version && r.version !== cfg.version_seen) {
           cfg = { ...cfg, version_seen: r.version };
           try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响 */ }

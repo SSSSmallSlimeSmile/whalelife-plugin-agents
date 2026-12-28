@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dshRun, dshStatus, normalizeDsh, writeDshPatch } from "./dsh.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { notifyJob, settle } from "../../shared/finish.ts";
 import { reconcileJobs } from "../../shared/reconcile.ts";
 import { refreshDshQuota } from "./quota.ts";
 import type { DshConfig as Config, DshPermission } from "./dsh.ts";
@@ -85,7 +86,7 @@ export async function apply(ctx: Context) {
   };
   await reload();
   // 上一任 worker 没来得及收尾的 running：醒来按时限补记（只写台账，不碰进程）。
-  reconcileJobs({ ledger, label: "无头 DSH", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds });
+  reconcileJobs({ ledger, label: "无头 DSH", logger: ctx.logger, defaultTimeout: cfg.timeout_seconds, onSettled: (id) => notifyJob(ledger, id, { agent: "dsh-stale", cfg, logger: ctx.logger, label: "无头 DSH 补记" }) });
   await mkdir(WORK, { recursive: true });
 
   const doRun = async (prompt: string, opts: any) => {
@@ -109,10 +110,10 @@ export async function apply(ctx: Context) {
         patchFile: patchFile || undefined,
       });
       await recordRun(prompt, r, t0, jobId);
-      await ledger.finish(jobId, r);
+      await settle(ledger, jobId, r, {}, { agent: "dsh", cfg, logger: ctx.logger, label: "无头 DSH" });
       return { ...r, job_id: jobId };
     } catch (error: any) {
-      await ledger.finish(jobId, { ok: false, seconds: Math.round((Date.now() - t0) / 100) / 10, error: error?.message ?? String(error) });
+      await settle(ledger, jobId, { ok: false, seconds: Math.round((Date.now() - t0) / 100) / 10, error: error?.message ?? String(error) }, {}, { agent: "dsh", cfg, logger: ctx.logger, label: "无头 DSH" });
       throw error;
     } finally {
       await liveEnd(live);
