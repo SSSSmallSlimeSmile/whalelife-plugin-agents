@@ -173,6 +173,7 @@ sandbox 给 `workspace-write` 时它才改得动文件；只审不改就给 `rea
 
 ## 版本
 
+- 0.6.3 — 六个 `xxx_ack` 合并成一个 `agents_ack`（父插件注册，`{"agent":"codex|dsh|…","id":"…"}`，省 agent 就六家一起、省 id 就把待验收全标掉）；各子插件不再各占一个工具位，页面按钮仍走各自的 HTTP 端点
 - 0.6.0 — 派出即记账：六个子插件共用 `shared/jobs.ts`（`running` / `finished` / `acked`，落盘在各自 `data/jobs/`），`xxx_run` 回执带 `job_id`、`xxx_status` 带 `in_flight`、新增 `xxx_ack` 与页面「在跑 / 未验收」块（超时没回来的标 `stale`）；收尾唤醒统一走 `shared/notify.ts`（codex 成功发 `codex`、失败发 `codex-fail`）；各子插件 README 补这一节，与「自我唤醒」互相推荐
 - 0.5.2 — 总览页显示各代理的额度 / 积分（codex 的 rate_limits、marvis 的 wallet、workbuddy 的 buddy-credits）
 - 0.5.1 — 新增「额外可写目录」（workspace-write 下给 `cwd` 之外的目录当可写根）；`marvis_run` / 设置页「任务时间上限」300 → 540 秒（宿主插件调用默认 600 秒就切，故封顶 540）

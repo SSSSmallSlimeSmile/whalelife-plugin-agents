@@ -159,24 +159,6 @@ export async function apply(ctx: Context) {
     },
   });
 
-  ctx.tools.register({
-    name: "marvis_ack",
-    description:
-      "把 Marvis 派活台账里已经验收的活标掉：给 id 标那一条，不给就把所有跑完待验收的都标掉。标完 marvis_status 的 in_flight 里就不再出现它们。",
-    schema: {
-      type: "object",
-      properties: {
-        id: { type: "string", description: "要标的 job_id（marvis_run 返回的那个），省略则把所有 finished 的都标掉" },
-      },
-    },
-    danger: "safe",
-    run: async (args: any) => {
-      const id = typeof args?.id === "string" && args.id.trim() ? args.id.trim() : "";
-      const done = await ledger.ack(id || undefined);
-      return JSON.stringify({ ok: true, acked: done, count: done.length });
-    },
-  });
-
   ctx.web.api("/plugins/agents/marvis/jobs", async (_req: any, res: any) => {
     const now = Date.now();
     const jobs = await ledger.list();

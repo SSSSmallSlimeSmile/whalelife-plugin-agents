@@ -14,6 +14,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatQuota, readQuota } from "./shared/quota.ts";
+import { makeJobs } from "./shared/jobs.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SUB = join(HERE, "sub");
@@ -142,6 +143,39 @@ function clock(t: number): string {
 }
 
 export async function apply(ctx: Context) {
+
+  // 六家的派活台账本来每家各注册一个 xxx_ack，光名字就占六条工具位。
+  // 合成的这一个等价于原来那六个：给 agent 就只动那一家，不给就六家一起。
+  // 各家的页面按钮走的还是自己的 HTTP 端点，不经过这里。
+  ctx.tools.register({
+    name: "agents_ack",
+    description:
+      "把无头代理派活台账里已经验收的活标掉：agent 选 codex / dsh / opencode / marvis / antigravity / workbuddy，省略就六家一起；id 是那条 job_id，省略就把跑完待验收的全标掉。标完对应 xxx_status 的 in_flight 里不再出现它们。",
+    schema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", description: "哪一家；省略 = 六家都标" },
+        id: { type: "string", description: "要标的 job_id（xxx_run 返回的那个）；省略 = 把那家所有 finished 的都标掉" },
+      },
+    },
+    danger: "safe",
+    run: async (args: any) => {
+      const who = String(args?.agent ?? "").trim().toLowerCase();
+      const id = String(args?.id ?? "").trim();
+      if (who && !ORDER.includes(who)) {
+        return JSON.stringify({ ok: false, error: `不认识 ${who}；可选：${ORDER.join(" / ")}` });
+      }
+      const targets = who ? [who] : ORDER;
+      const acked: Record<string, string[]> = {};
+      for (const name of targets) {
+        const board = makeJobs(join(SUB, name, "data", "jobs"));
+        acked[name] = await board.ack(id || undefined);
+      }
+      const count = Object.values(acked).reduce((n, x) => n + x.length, 0);
+      return JSON.stringify({ ok: true, acked, count });
+    },
+  });
+
   ctx.web.page(
     "/plugins/agents/",
     async (_req: any, res: any) => {
