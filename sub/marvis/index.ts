@@ -24,11 +24,13 @@ function numOrNull(v: any): number | null {
 async function noteWallet(r: any) {
   const w = r?.wallet;
   if (!w || typeof w !== "object") return;
-  const available = numOrNull(w.available);
-  const total = numOrNull(w.total);
-  const used = numOrNull(w.used);
+  // Marvis 的 token.wallet 回的是 avail_tokens / total_tokens / used_tokens（单位 tokens）；
+  // 别的形状照 available / total / used 读。字段读不到就不写，免得总览页显示一个假 0。
+  const available = numOrNull(w.available) ?? numOrNull(w.avail_tokens);
+  const total = numOrNull(w.total) ?? numOrNull(w.total_tokens);
+  const used = numOrNull(w.used) ?? numOrNull(w.used_tokens);
   if (available === null && total === null && used === null) return;
-  await writeQuota(DATA, { at: Date.now(), kind: "wallet", available, total, used });
+  await writeQuota(DATA, { at: Date.now(), kind: "wallet", unit: "tokens", available, total, used });
 }
 let liveSeq = 0;
 async function liveBegin(kind: string, title: string): Promise<string> {

@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { antigravityAsk, antigravityStatus, normalizeAntigravity as normalize } from "./antigravity.ts";
 import { makeJobs } from "../../shared/jobs.ts";
+import { recordAntigravityQuota } from "./quota.ts";
 import type { AntigravityConfig as Config } from "./antigravity.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -99,6 +100,7 @@ export async function apply(ctx: Context) {
         cfg = { ...cfg, version_seen: r.version };
         try { await ctx.config.save("config.json", cfg); } catch { /* 存不下不影响这次回答 */ }
       }
+      void recordAntigravityQuota(DATA);
       return { ...r, job_id: jobId };
     } catch (error: any) {
       await ledger.finish(jobId, { ok: false, error: error?.message ?? String(error) });
@@ -114,6 +116,7 @@ export async function apply(ctx: Context) {
     danger: "safe",
     run: async () => {
       await reload();
+      void recordAntigravityQuota(DATA);
       return JSON.stringify({ ...(await antigravityStatus(cfg)), in_flight: await ledger.inFlight() });
     },
   });
@@ -227,6 +230,7 @@ export async function apply(ctx: Context) {
 
   ctx.web.api("/plugins/agents/antigravity/status", async (_req: any, res: any) => {
     await reload();
+    void recordAntigravityQuota(DATA);
     let body: any;
     try {
       body = await antigravityStatus(cfg);

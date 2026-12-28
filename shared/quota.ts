@@ -19,8 +19,14 @@ export type Quota =
       secondary?: RateLimitWindow | null;
       credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | null } | null;
     }
-  | { at: number; kind: "wallet"; available?: number | null; total?: number | null; used?: number | null }
-  | { at: number; kind: "credits"; total?: number | null; account?: string | null; label?: string | null };
+  | { at: number; kind: "wallet"; unit?: string | null; available?: number | null; total?: number | null; used?: number | null }
+  | { at: number; kind: "credits"; total?: number | null; account?: string | null; label?: string | null }
+  | {
+      at: number;
+      kind: "buckets";
+      items?: { name?: string | null; remainingPercent?: number | null }[] | null;
+      note?: string | null;
+    };
 
 /** 写 data/quota.json（先写临时文件再改名；任何失败都吞掉——这是展示件）。 */
 export async function writeQuota(dataDir: string, quota: Quota): Promise<void> {
@@ -46,6 +52,13 @@ export async function readQuota(dataDir: string): Promise<Quota | null> {
   }
 }
 
+/** 大数字收成「974.3万」这种；小数字原样。 */
+function compact(n: number): string {
+  if (n >= 1e8) return (n / 1e8).toFixed(2).replace(/\.?0+$/, "") + "亿";
+  if (n >= 1e4) return (n / 1e4).toFixed(1).replace(/\.0$/, "") + "万";
+  return String(n);
+}
+
 /** 一行字的额度摘要（总览页用）；没数据回 null。 */
 export function formatQuota(q: Quota | null): string | null {
   if (!q) return null;
@@ -61,7 +74,15 @@ export function formatQuota(q: Quota | null): string | null {
     const av = q.available;
     const total = q.total;
     if (av === undefined || av === null) return null;
-    return `额度 剩 ${av}${total !== undefined && total !== null ? ` / 共 ${total}` : ""}`;
+    const unit = q.unit === "tokens" ? " tokens" : "";
+    return `额度 剩 ${compact(av)}${total !== undefined && total !== null ? ` / 共 ${compact(total)}` : ""}${unit}`;
+  }
+  if (q.kind === "buckets") {
+    const parts = (q.items ?? [])
+      .filter((i) => i && typeof i.remainingPercent === "number")
+      .map((i) => `${i.name ? `${i.name}剩 ` : "剩 "}${Math.round(i.remainingPercent as number)}%`);
+    if (!parts.length) return null;
+    return `额度 ${parts.join(" · ")}${q.note ? ` · ${q.note}` : ""}`;
   }
   if (q.kind === "credits") {
     if (q.total === undefined || q.total === null) return null;
