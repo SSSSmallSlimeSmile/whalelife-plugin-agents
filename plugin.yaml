@@ -4,6 +4,6 @@ description: 集中管理 Codex、DSH、Marvis、Antigravity、WorkBuddy 和 Ope
 version: 0.6.10
 apiVersion: "1.0.0"
 depends: [web, tools]
-sub: [codex, dsh, marvis, antigravity, workbuddy, opencode]
+sub: [codex, dsh, opencode, marvis, antigravity, workbuddy]
 console:
   groupChildren: true

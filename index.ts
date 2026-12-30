@@ -12,12 +12,18 @@
 import type { Context } from "whalelife";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { formatQuota, readQuota } from "./shared/quota.ts";
 import { makeJobs } from "./shared/jobs.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SUB = join(HERE, "sub");
+/** 宿主根：本插件在 <宿主>/plugins/agents，往上两级。 */
+const HOST = join(HERE, "..", "..");
+const PLUGS = join(HOST, "plugins");
+/** 独立安装的无头插件约定：自己目录里放这个名字，导出 card 和 status()。
+ *  父插件扫到就接上——不 import 对方发布包以外的路径，也不要求父母同仓。 */
+const EXT_FILE = "agents-adapter.ts";
 /** 排在前面的先显示；不在表里的按名字排在后面。 */
 const ORDER = ["codex", "dsh", "opencode", "marvis", "antigravity", "workbuddy"];
 /** 卡片上的色块字与工具名（工具名只是展示用，真实注册在各自子插件里）。 */
@@ -32,6 +38,8 @@ const META: Record<string, { icon: string; color: string; tools: string }> = {
 
 type Kid = {
   dir: string;
+  /** 点「打开」跳哪儿：同仓是 agents/<name>，独立插件是它自己的 id。 */
+  open: string;
   name: string;
   description: string;
   version: string;
@@ -67,12 +75,70 @@ async function quotaOf(dir: string, folder: string): Promise<string | null> {
   return null;
 }
 
-async function readChild(dir: string, folder: string): Promise<Kid | null> {
+async function exists(p: string): Promise<boolean> {
+  try {
+    await stat(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 一家的家目录：同仓 sub/<name> 优先；其次独立安装的 plugins/<id>（自带 agents-adapter.ts）。
+ *  拆库就是把人从 sub/ 挪到 plugins/，这里不用改。 */
+async function homeOf(name: string): Promise<{ id: string; dir: string; external: boolean } | null> {
+  const key = String(name ?? "").trim().toLowerCase();
+  if (!key) return null;
+  for (const cand of [key, key.replace(/^headless-/, "")]) {
+    const inner = join(SUB, cand);
+    if (await exists(join(inner, "plugin.yaml"))) return { id: "agents/" + cand, dir: inner, external: false };
+  }
+  for (const cand of [key, "headless-" + key]) {
+    const dir = join(PLUGS, cand);
+    if (await exists(join(dir, EXT_FILE))) return { id: cand, dir, external: true };
+  }
+  return null;
+}
+
+/** 独立安装、且声明了 agents-adapter.ts 的插件 id。 */
+async function externalNames(): Promise<string[]> {
+  const out: string[] = [];
+  let dirs: any[] = [];
+  try {
+    dirs = await readdir(PLUGS, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of dirs) {
+    if (!e.isDirectory()) continue;
+    if (await exists(join(PLUGS, e.name, EXT_FILE))) out.push(e.name);
+  }
+  return out;
+}
+
+/** 现在接得上的全部名字：同仓 sub/ 的 + 独立安装的；ORDER 决定先后。 */
+async function allNames(): Promise<string[]> {
+  let inner: string[] = [];
+  try {
+    inner = (await readdir(SUB, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name);
+  } catch {
+    /* 没有 sub 就只剩独立安装的 */
+  }
+  const names = new Set<string>(inner);
+  for (const n of await externalNames()) names.add(n);
+  return [...names].sort((a, b) => {
+    const ia = ORDER.indexOf(a), ib = ORDER.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+  });
+}
+
+async function readChild(dir: string, folder: string, openTo: string): Promise<Kid | null> {
   try {
     const y = parseYaml(await readFile(join(dir, "plugin.yaml"), "utf8"));
     if (!y.id) return null;
     return {
       dir: folder,
+      open: openTo,
       name: y.name || y.id,
       description: y.description || "",
       version: y.version || "",
@@ -142,78 +208,37 @@ function clock(t: number): string {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-/** 六家深查时的模块入口。codex 例外：它的可执行文件判定在闭包里，只给台账和最近一次。 */
-async function subConfig(name: string, normalize: (raw: any) => any): Promise<any> {
-  try {
-    return normalize(JSON.parse(await readFile(join(SUB, name, "data", "config.json"), "utf8")));
-  } catch {
-    return normalize(null);
-  }
-}
-
 async function inFlightOf(name: string): Promise<any[]> {
   try {
-    return await makeJobs(join(SUB, name, "data", "jobs")).inFlight();
+    const home = await homeOf(name);
+    if (!home) return [];
+    return await makeJobs(join(home.dir, "data", "jobs")).inFlight();
   } catch {
     return [];
   }
 }
 
-/** 一家一家的深查。模块懒加载：哪家没装好，只坏那一家，别的照常。 */
+/** 一家一家的深查。每一家（同仓的、独立装的）都只经自己的 agents-adapter.ts 说话：
+ *  父插件不 import 人家的实现，只调用约定的 status()。拆库就是搬目录，这里不用改。 */
 async function deepStatus(name: string): Promise<any> {
+  const home = await homeOf(name);
   const jobs = await inFlightOf(name);
-  const last = await latestRun(join(SUB, name));
+  const last = await latestRun(home ? home.dir : join(SUB, name));
+  if (!home) return { ok: false, error: `不认识 ${name}`, in_flight: jobs, last };
   try {
-    switch (name) {
-      case "dsh": {
-        const m: any = await import("./sub/dsh/dsh.ts");
-        const q: any = await import("./sub/dsh/quota.ts");
-        await q.refreshDshQuota(join(SUB, name, "data")).catch(() => {});
-        return { ...m.dshStatus(await subConfig(name, m.normalizeDsh)), in_flight: jobs, last };
-      }
-      case "marvis": {
-        const m: any = await import("./sub/marvis/marvis.ts");
-        return { ...(await m.marvisStatus(await subConfig(name, m.normalizeMarvis))), in_flight: jobs, last };
-      }
-      case "antigravity": {
-        const m: any = await import("./sub/antigravity/antigravity.ts");
-        const q: any = await import("./sub/antigravity/quota.ts");
-        void q.recordAntigravityQuota(join(SUB, name, "data"));
-        return { ...(await m.antigravityStatus(await subConfig(name, m.normalizeAntigravity))), in_flight: jobs, last };
-      }
-      case "opencode": {
-        const m: any = await import("./sub/opencode/opencode.ts");
-        const q: any = await import("./sub/opencode/quota.ts");
-        await q.refreshOpenCodeQuota(await subConfig(name, m.normalizeOpenCode), join(SUB, name, "data")).catch(() => {});
-        return { ...(await m.opencodeStatus(await subConfig(name, m.normalizeOpenCode))), in_flight: jobs, last };
-      }
-      case "workbuddy": {
-        const m: any = await import("./sub/workbuddy/workbuddy.ts");
-        // workbuddyAcpReady 在 workbuddy-acp.ts 里，不在 workbuddy.ts；原来从 m 上取，必是 undefined。
-        const a: any = await import("./sub/workbuddy/workbuddy-acp.ts");
-        const cfg = await subConfig(name, m.normalizeWorkBuddy);
-        const st: any = await m.workbuddyStatus(cfg);
-        let acp: any = null;
-        try {
-          acp = await a.workbuddyAcpReady(cfg);
-        } catch (e: any) {
-          acp = { ok: false, error: e?.message ?? String(e) };
-        }
-        return { ...st, acp, in_flight: jobs, last };
-      }
-      case "codex":
-        // 可执行文件路径、在跑进程都在 codex 自己的闭包里，这里只给台账和最近一次；
-        // 要看 exe 和在跑列表，打开 codex 页面（它自己有一份）。
-        return { ok: true, in_flight: jobs, last, note: "可执行文件与在跑进程看 codex 页面。" };
-      default:
-        return { ok: false, error: `不认识 ${name}`, in_flight: jobs, last };
-    }
+    const m: any = await import(pathToFileURL(join(home.dir, EXT_FILE)).href);
+    return { ...(await m.status()), in_flight: jobs, last };
   } catch (error: any) {
     return { ok: false, error: error?.message ?? String(error), in_flight: jobs, last };
   }
 }
 
 export async function apply(ctx: Context) {
+
+  // 拆库之后，独立安装的那几家（比如 plugins/opencode）用 depends: [agents] 表示
+  // 「要有这个父插件才跑」。宿主的 depends 只认 ctx.provide 出去的服务名，
+  // 插件 id 本身不算服务，所以这里把父插件挂成名字就叫 agents 的服务。
+  ctx.provide("agents", { id: "agents", ready: true });
 
   // 六家的派活台账本来每家各注册一个 xxx_ack，光名字就占六条工具位。
   // 合成的这一个等价于原来那六个：给 agent 就只动那一家，不给就六家一起。
@@ -233,13 +258,18 @@ export async function apply(ctx: Context) {
     run: async (args: any) => {
       const who = String(args?.agent ?? "").trim().toLowerCase();
       const id = String(args?.id ?? "").trim();
-      if (who && !ORDER.includes(who)) {
-        return JSON.stringify({ ok: false, error: `不认识 ${who}；可选：${ORDER.join(" / ")}` });
+      if (who && !(await homeOf(who))) {
+        return JSON.stringify({ ok: false, error: `不认识 ${who}；可选：${(await allNames()).join(" / ")}` });
       }
-      const targets = who ? [who] : ORDER;
+      const targets = who ? [who] : await allNames();
       const acked: Record<string, string[]> = {};
       for (const name of targets) {
-        const board = makeJobs(join(SUB, name, "data", "jobs"));
+        const home = await homeOf(name);
+        if (!home) {
+          acked[name] = [];
+          continue;
+        }
+        const board = makeJobs(join(home.dir, "data", "jobs"));
         acked[name] = await board.ack(id || undefined);
       }
       const count = Object.values(acked).reduce((n, x) => n + x.length, 0);
@@ -263,12 +293,12 @@ export async function apply(ctx: Context) {
     danger: "safe",
     run: async (args: any) => {
       const who = String(args?.agent ?? "").trim().toLowerCase();
-      if (who && !ORDER.includes(who)) {
-        return JSON.stringify({ ok: false, error: `不认识 ${who}；可选：${ORDER.join(" / ")}` });
+      if (who && !(await homeOf(who))) {
+        return JSON.stringify({ ok: false, error: `不认识 ${who}；可选：${(await allNames()).join(" / ")}` });
       }
       if (who) return JSON.stringify({ ok: true, agent: who, ...(await deepStatus(who)) });
       const agents: Record<string, any> = {};
-      for (const name of ORDER) {
+      for (const name of await allNames()) {
         const d = await deepStatus(name);
         agents[name] = {
           ok: d.ok !== false,
@@ -297,7 +327,13 @@ export async function apply(ctx: Context) {
       });
       const kids: Kid[] = [];
       for (const f of folders) {
-        const k = await readChild(join(SUB, f), f);
+        const k = await readChild(join(SUB, f), f, "agents/" + f);
+        if (k) kids.push(k);
+      }
+      // 独立安装的无头也列进来：点「打开」走它自己的页，不经过这里。
+      for (const f of await externalNames()) {
+        if (kids.some((k) => k.open === f)) continue;
+        const k = await readChild(join(PLUGS, f), f, f);
         if (k) kids.push(k);
       }
       const card = (k: Kid) => {
@@ -314,7 +350,7 @@ export async function apply(ctx: Context) {
           `<div class="kid-main">` +
           `<div class="kid-head"><b>${esc(k.name)}</b><span class="kid-ver">v${esc(k.version)}</span>` +
           (k.last ? `<span class="kid-state ${st}">${esc(k.last.state)}</span>` : "") +
-          `<button class="btn small kid-open" type="button" data-open="${esc(k.dir)}">打开</button></div>` +
+          `<button class="btn small kid-open" type="button" data-open="${esc(k.open)}">打开</button></div>` +
           `<p class="kid-desc">${esc(k.description)}</p>` +
           (m.tools ? `<p class="kid-tools">${esc(m.tools)}</p>` : "") +
           `<p class="kid-last">${
@@ -379,7 +415,7 @@ export async function apply(ctx: Context) {
 <div class="panel-body">
 <fieldset><legend>子插件</legend>
   <p class="hint">每个无头是一个子插件，各自有页面（运行 / 设置 / 接入说明）和「最近几次」。点「打开」进它自己的页。</p>
-  <div class="kids">${kids.length ? kids.map(card).join("") : '<p class="hint">sub/ 下没有子插件。</p>'}</div>
+  <div class="kids">${kids.length ? kids.map(card).join("") : '<p class="hint">还没接上任何无头。</p>'}</div>
 </fieldset>
 <fieldset><legend>怎么用</legend>
   <p class="howto">派活：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code> / <code>opencode_run</code> / <code>marvis_run</code> / <code>antigravity_run</code> / <code>workbuddy_run</code>（同步等结果）。查状态只有一条 <code>agents_status</code>：不给 agent 看六家摘要，给 agent 看那一家详细。台账标验收用 <code>agents_ack</code>。</p>
@@ -392,7 +428,7 @@ document.getElementById("refresh").onclick=function(){location.reload();};
 document.querySelectorAll("[data-open]").forEach(function(b){
   b.onclick=function(){
     var name=b.getAttribute("data-open");
-    try{ top.location.hash="plugin:"+encodeURIComponent("agents/"+name); }
+    try{ top.location.hash="plugin:"+encodeURIComponent(name); }
     catch(e){ location.href="/plugins/agents/"+name+"/"; }
   };
 });

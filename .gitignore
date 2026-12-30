@@ -6,3 +6,9 @@ work/
 *.before-*
 
 commit-msg*.txt
+
+# 拆出的子插件：各自独立仓库（文件原地保留，不进本仓）
+sub/codex/
+sub/opencode/
+sub/antigravity/
+sub/workbuddy/

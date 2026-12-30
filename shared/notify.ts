@@ -3,15 +3,27 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 type WakeOptions = { source: string; id?: string; profile?: string; port?: number; password?: string };
 type WakeResult = { ok: true; accepted?: boolean } | { ok: false; error: string };
 
-/** 本实例宿主目录（plugins/agents/shared → 上三级）。 */
-const HOST_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+/** 本实例宿主目录：从本文件往上找第一个带 config/config.json 的目录。
+ *  子插件（plugins/agents/sub/<名>/shared）和独立安装（plugins/<名>/shared）层数不同，
+ *  写死「上三级」会在搬目录之后认不出端口，通知就悄声丢了。 */
+function findHostRoot(): string {
+  let dir = dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 8; i++) {
+    if (existsSync(join(dir, "config", "config.json"))) return dir;
+    const up = resolve(dir, "..");
+    if (up === dir) break;
+    dir = up;
+  }
+  return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+}
+const HOST_ROOT = findHostRoot();
 
 /** 读本实例宿主 config/config.json 里的 web.port / password；读不到就 null，**不猜端口**。 */
 export function hostWeb(): { port: number; password: string } | null {
