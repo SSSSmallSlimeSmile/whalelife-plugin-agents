@@ -224,7 +224,15 @@ async function deepStatus(name: string): Promise<any> {
   const home = await homeOf(name);
   const jobs = await inFlightOf(name);
   const last = await latestRun(home ? home.dir : join(SUB, name));
-  if (!home) return { ok: false, error: `不认识 ${name}`, in_flight: jobs, last };
+  if (!home) {
+    const half = await exists(join(SUB, name));
+    return {
+      ok: false,
+      error: half ? `目录在，但缺 plugin.yaml：${join(SUB, name)}（没装上或装坏了）` : `不认识 ${name}`,
+      in_flight: jobs,
+      last,
+    };
+  }
   try {
     const m: any = await import(pathToFileURL(join(home.dir, EXT_FILE)).href);
     return { ...(await m.status()), in_flight: jobs, last };
@@ -263,17 +271,18 @@ export async function apply(ctx: Context) {
       }
       const targets = who ? [who] : await allNames();
       const acked: Record<string, string[]> = {};
+      const skipped: string[] = [];
       for (const name of targets) {
         const home = await homeOf(name);
         if (!home) {
-          acked[name] = [];
+          skipped.push(name);
           continue;
         }
         const board = makeJobs(join(home.dir, "data", "jobs"));
         acked[name] = await board.ack(id || undefined);
       }
       const count = Object.values(acked).reduce((n, x) => n + x.length, 0);
-      return JSON.stringify({ ok: true, acked, count });
+      return JSON.stringify({ ok: true, acked, count, ...(skipped.length ? { skipped } : {}) });
     },
   });
 
@@ -314,6 +323,7 @@ export async function apply(ctx: Context) {
   ctx.web.page(
     "/plugins/agents/",
     async (_req: any, res: any) => {
+      try {
       const esc = (s: string) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
       let folders: string[] = [];
       try {
@@ -418,8 +428,8 @@ export async function apply(ctx: Context) {
   <div class="kids">${kids.length ? kids.map(card).join("") : '<p class="hint">还没接上任何无头。</p>'}</div>
 </fieldset>
 <fieldset><legend>怎么用</legend>
-  <p class="howto">派活：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code> / <code>opencode_run</code> / <code>marvis_run</code> / <code>antigravity_run</code> / <code>workbuddy_run</code>（同步等结果）。查状态只有一条 <code>agents_status</code>：不给 agent 看六家摘要，给 agent 看那一家详细。台账标验收用 <code>agents_ack</code>。</p>
-  <p class="howto">要新接一个无头：照 <code>sub/codex</code> 的形状在 <code>sub/</code> 下建一个子插件（<code>plugin.yaml</code> + <code>index.ts</code> + <code>README.md</code>），再把它加到本插件 <code>plugin.yaml</code> 的 <code>sub:</code> 列表里。总览页会自动多出它那一张卡。每个子插件的「接入说明」页签里有整段对齐说明。</p>
+  <p class="howto">派活：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code> / <code>opencode_run</code> / <code>marvis_run</code> / <code>antigravity_run</code> / <code>workbuddy_run</code>（同步等结果）。查状态只有一条 <code>agents_status</code>：不给 agent 看各家摘要，给 agent 看那一家详细。台账标验收用 <code>agents_ack</code>。</p>
+  <p class="howto">每家可以单独发包：包内 <code>id</code> 写 <code>agents/&lt;名字&gt;</code>，装上就落在 <code>plugins/agents/sub/&lt;名字&gt;</code>，本页自动多出它那一张卡；没装的那家不出现，也不报错。父包只带 dsh、marvis。新接一家：照 <code>sub/codex</code> 的形状建（<code>plugin.yaml</code> + <code>index.ts</code> + <code>agents-adapter.ts</code> + <code>README.md</code>），<code>depends</code> 写上 <code>agents</code>，并把它加进本插件 <code>plugin.yaml</code> 的 <code>sub:</code> 列表。升级完要 reload 本插件，否则版本号还是旧的。</p>
 </fieldset>
 </div>
 </div>
@@ -433,6 +443,12 @@ document.querySelectorAll("[data-open]").forEach(function(b){
   };
 });
 </script></body></html>`);
+      } catch (e: any) {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("无头代理页出错：" + (e?.message ?? String(e)));
+        }
+      }
     },
     { title: "无头代理", settings: true, navigation: true },
   );
