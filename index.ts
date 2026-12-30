@@ -13,6 +13,7 @@ import type { Context } from "whalelife";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parse as parseYaml } from "yaml";
 import { formatQuota, readQuota } from "./shared/quota.ts";
 import { makeJobs } from "./shared/jobs.ts";
 
@@ -21,8 +22,7 @@ const SUB = join(HERE, "sub");
 /** 宿主根：本插件在 <宿主>/plugins/agents，往上两级。 */
 const HOST = join(HERE, "..", "..");
 const PLUGS = join(HOST, "plugins");
-/** 独立安装的无头插件约定：自己目录里放这个名字，导出 card 和 status()。
- *  父插件扫到就接上——不 import 对方发布包以外的路径，也不要求父母同仓。 */
+/** 独立插件和子包都通过这个文件导出 status()。 */
 const EXT_FILE = "agents-adapter.ts";
 /** 排在前面的先显示；不在表里的按名字排在后面。 */
 const ORDER = ["codex", "dsh", "opencode", "marvis", "antigravity", "workbuddy"];
@@ -75,91 +75,85 @@ async function quotaOf(dir: string, folder: string): Promise<string | null> {
   return null;
 }
 
-async function exists(p: string): Promise<boolean> {
+type Parent = { version: string; sub: string[] };
+type Home = { name: string; id: string; dir: string };
+type Problem = { name: string; label: string; error: string };
+type Installation = Problem | (Home & { manifest: { name?: string; description?: string; version?: string } });
+
+/** 0.7.0 开始提供拆包所需的 agents 服务。随父包安装的两家不依赖它。 */
+function supportsSplit(version: string): boolean {
+  const [major, minor] = version.split(".").map(Number);
+  return major > 0 || (major === 0 && minor >= 7);
+}
+
+async function hasFile(file: string): Promise<boolean> {
+  return stat(file).then((s) => s.isFile(), () => false);
+}
+
+async function inspect(parent: Parent, home: Home): Promise<Installation> {
+  const { name, dir, id } = home;
+  const broken = (error: string): Problem => ({ name, label: "半个装", error });
+  if (id === name && parent.sub.includes(name)) {
+    return { name, label: "装错位置", error: `装错位置：plugins/${name} 应装到 plugins/agents/sub/${name}。请用完整 ID agents/${name} 安装。` };
+  }
+  const yaml = join(dir, "plugin.yaml");
+  if (!(await hasFile(yaml))) return broken(`目录在，但缺 plugin.yaml：${dir}。请重装 ${id}。`);
   try {
-    await stat(p);
-    return true;
+    const manifest = parseYaml(await readFile(yaml, "utf8"));
+    if (manifest?.id !== name) return broken(`${id} 的 plugin.yaml 中 id 应为 ${name}，请核对安装包。`);
+    if (manifest.depends?.includes("agents") && !supportsSplit(parent.version)) {
+      return { name, label: "版本不匹配", error: `版本不匹配：${id} v${manifest.version} 依赖 agents 服务，父插件 v${parent.version} 不提供。请升级父插件到 0.7.0 或更高版本并重载。` };
+    }
+    if (!(await hasFile(join(dir, EXT_FILE)))) return broken(`目录在，但缺 ${EXT_FILE}：${dir}。请重装 ${id}。`);
+    if (!(await hasFile(join(dir, "index.ts")))) return broken(`目录在，但缺 index.ts：${dir}。请重装 ${id}。`);
+    if (id !== name && !parent.sub.includes(name)) {
+      return { name, label: "未声明", error: `父插件 plugin.yaml 的 sub 列表未声明 ${name}，宿主不会加载它。` };
+    }
+    return { ...home, manifest };
   } catch {
-    return false;
+    return broken(`${id} 的 plugin.yaml 无法读取或解析，请检查文件。`);
   }
 }
 
-/** 一家的家目录：同仓 sub/<name> 优先；其次独立安装的 plugins/<id>（自带 agents-adapter.ts）。
- *  拆库就是把人从 sub/ 挪到 plugins/，这里不用改。 */
-async function homeOf(name: string): Promise<{ id: string; dir: string; external: boolean } | null> {
-  const key = String(name ?? "").trim().toLowerCase();
-  if (!key) return null;
-  for (const cand of [key, key.replace(/^headless-/, "")]) {
-    const inner = join(SUB, cand);
-    if (await exists(join(inner, "plugin.yaml"))) return { id: "agents/" + cand, dir: inner, external: false };
+async function directories(dir: string): Promise<string[]> {
+  try {
+    return (await readdir(dir, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name);
+  } catch {
+    return [];
   }
-  for (const cand of [key, "headless-" + key]) {
-    const dir = join(PLUGS, cand);
-    if (await exists(join(dir, EXT_FILE))) return { id: cand, dir, external: true };
-  }
-  return null;
 }
 
-/** 独立安装、且声明了 agents-adapter.ts 的插件 id。 */
-async function externalNames(): Promise<string[]> {
-  const out: string[] = [];
-  let dirs: any[] = [];
-  try {
-    dirs = await readdir(PLUGS, { withFileTypes: true });
-  } catch {
-    return out;
+/** 页面与两个工具共用一次发现结果。只从发现的目录选取目标，不把工具参数拼入路径。 */
+async function installations(parent: Parent, who = ""): Promise<Installation[]> {
+  const [inner, outer] = await Promise.all([directories(SUB), directories(PLUGS)]);
+  const homes: Home[] = inner.map((name) => ({ name, id: "agents/" + name, dir: join(SUB, name) }));
+  if (who) {
+    const home = homes.find((h) => h.name === who) ?? homes.find((h) => h.name === who.replace(/^headless-/, ""));
+    if (home) return [await inspect(parent, home)];
   }
-  for (const e of dirs) {
-    if (!e.isDirectory()) continue;
-    if (await exists(join(PLUGS, e.name, EXT_FILE))) out.push(e.name);
+  for (const name of outer) {
+    const dir = join(PLUGS, name);
+    if (await hasFile(join(dir, EXT_FILE))) homes.push({ name, id: name, dir });
   }
-  return out;
-}
-
-/** 现在接得上的全部名字：同仓 sub/ 的 + 独立安装的；ORDER 决定先后。 */
-async function allNames(): Promise<string[]> {
-  let inner: string[] = [];
-  try {
-    inner = (await readdir(SUB, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name);
-  } catch {
-    /* 没有 sub 就只剩独立安装的 */
+  if (who) {
+    const home = homes.find((h) => h.id === who) ?? homes.find((h) => h.id === "headless-" + who);
+    if (home) return [await inspect(parent, home)];
+    if (outer.includes(who)) return [{ name: who, label: "未适配", error: `目录在，但缺 ${EXT_FILE}：plugins/${who}（这一家还没适配父插件）` }];
+    const error = parent.sub.includes(who) ? `未安装 agents/${who}，请先安装该子包。` : `不认识 ${who}；可选：${homes.map((h) => h.name).join(" / ")}`;
+    return [{ name: who, label: "未安装", error }];
   }
-  const names = new Set<string>(inner);
-  for (const n of await externalNames()) names.add(n);
-  return [...names].sort((a, b) => {
-    const ia = ORDER.indexOf(a), ib = ORDER.indexOf(b);
-    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+  homes.sort((a, b) => {
+    const ia = ORDER.indexOf(a.name), ib = ORDER.indexOf(b.name);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.name.localeCompare(b.name);
   });
-}
-
-async function readChild(dir: string, folder: string, openTo: string): Promise<Kid | null> {
-  try {
-    const y = parseYaml(await readFile(join(dir, "plugin.yaml"), "utf8"));
-    if (!y.id) return null;
-    return {
-      dir: folder,
-      open: openTo,
-      name: y.name || y.id,
-      description: y.description || "",
-      version: y.version || "",
-      last: await latestRun(dir),
-      quota: await quotaOf(dir, folder),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function parseYaml(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of text.split(/\r?\n/)) {
-    const m = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
-    if (!m) continue;
-    let v = m[2].trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-    out[m[1]] = v;
-  }
-  return out;
+  return Promise.all(homes.map(async (home) => {
+    const result = await inspect(parent, home);
+    // 同名错装副本单列，不能覆盖装对的那家。
+    if ("error" in result && home.id === home.name && inner.includes(home.name)) {
+      return { ...result, name: "plugins/" + home.name };
+    }
+    return result;
+  }));
 }
 
 /** 最近一次运行。两种记法都认：runs/<id>/meta.json（codex）与 runs/<id>.json（其余）。 */
@@ -208,31 +202,11 @@ function clock(t: number): string {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-async function inFlightOf(name: string): Promise<any[]> {
-  try {
-    const home = await homeOf(name);
-    if (!home) return [];
-    return await makeJobs(join(home.dir, "data", "jobs")).inFlight();
-  } catch {
-    return [];
-  }
-}
-
-/** 一家一家的深查。每一家（同仓的、独立装的）都只经自己的 agents-adapter.ts 说话：
- *  父插件不 import 人家的实现，只调用约定的 status()。拆库就是搬目录，这里不用改。 */
-async function deepStatus(name: string): Promise<any> {
-  const home = await homeOf(name);
-  const jobs = await inFlightOf(name);
-  const last = await latestRun(home ? home.dir : join(SUB, name));
-  if (!home) {
-    const half = await exists(join(SUB, name));
-    return {
-      ok: false,
-      error: half ? `目录在，但缺 plugin.yaml：${join(SUB, name)}（没装上或装坏了）` : `不认识 ${name}`,
-      in_flight: jobs,
-      last,
-    };
-  }
+/** 单家导入失败或 status() 抛错只影响自己的结果。 */
+async function deepStatus(home: Installation): Promise<any> {
+  if ("error" in home) return { ok: false, error: home.error, in_flight: [], last: null };
+  const jobs = await makeJobs(join(home.dir, "data", "jobs")).inFlight().catch(() => []);
+  const last = await latestRun(home.dir);
   try {
     const m: any = await import(pathToFileURL(join(home.dir, EXT_FILE)).href);
     return { ...(await m.status()), in_flight: jobs, last };
@@ -241,23 +215,9 @@ async function deepStatus(name: string): Promise<any> {
   }
 }
 
-/** 叫不出名的原因：压根没有，还是目录在、缺关键文件（半装 / 没适配）。 */
-async function whyNot(name: string): Promise<string> {
-  const key = String(name ?? "").trim().toLowerCase();
-  const list = (await allNames()).join(" / ");
-  const inner = join(SUB, key);
-  if (await exists(inner)) return `目录在，但缺 plugin.yaml：${inner}（没装上或装坏了）；可选：${list}`;
-  const ext = join(PLUGS, key);
-  if (await exists(ext)) return `目录在，但缺 ${EXT_FILE}：${ext}（这一家还没适配父插件）；可选：${list}`;
-  return `不认识 ${name}；可选：${list}`;
-}
-
 export async function apply(ctx: Context) {
-
-  // 拆库之后，独立安装的那几家（比如 plugins/opencode）用 depends: [agents] 表示
-  // 「要有这个父插件才跑」。宿主的 depends 只认 ctx.provide 出去的服务名，
-  // 插件 id 本身不算服务，所以这里把父插件挂成名字就叫 agents 的服务。
-  ctx.provide("agents", { id: "agents", ready: true });
+  const parent: Parent = parseYaml(await readFile(join(HERE, "plugin.yaml"), "utf8"));
+  if (supportsSplit(parent.version)) ctx.provide("agents", { id: "agents", ready: true });
 
   // 六家的派活台账本来每家各注册一个 xxx_ack，光名字就占六条工具位。
   // 合成的这一个等价于原来那六个：给 agent 就只动那一家，不给就六家一起。
@@ -277,20 +237,17 @@ export async function apply(ctx: Context) {
     run: async (args: any) => {
       const who = String(args?.agent ?? "").trim().toLowerCase();
       const id = String(args?.id ?? "").trim();
-      if (who && !(await homeOf(who))) {
-        return JSON.stringify({ ok: false, error: await whyNot(who) });
-      }
-      const targets = who ? [who] : await allNames();
+      const targets = await installations(parent, who);
+      if (who && "error" in targets[0]) return JSON.stringify({ ok: false, error: targets[0].error });
       const acked: Record<string, string[]> = {};
       const skipped: string[] = [];
-      for (const name of targets) {
-        const home = await homeOf(name);
-        if (!home) {
-          skipped.push(name);
+      for (const home of targets) {
+        if ("error" in home) {
+          skipped.push(home.name);
           continue;
         }
         const board = makeJobs(join(home.dir, "data", "jobs"));
-        acked[name] = await board.ack(id || undefined);
+        acked[who || home.name] = await board.ack(id || undefined);
       }
       const count = Object.values(acked).reduce((n, x) => n + x.length, 0);
       return JSON.stringify({ ok: true, acked, count, ...(skipped.length ? { skipped } : {}) });
@@ -313,14 +270,12 @@ export async function apply(ctx: Context) {
     danger: "safe",
     run: async (args: any) => {
       const who = String(args?.agent ?? "").trim().toLowerCase();
-      if (who && !(await homeOf(who))) {
-        return JSON.stringify({ ok: false, error: await whyNot(who) });
-      }
-      if (who) return JSON.stringify({ ok: true, agent: who, ...(await deepStatus(who)) });
+      const targets = await installations(parent, who);
+      if (who) return JSON.stringify({ ok: true, agent: who, ...(await deepStatus(targets[0])) });
       const agents: Record<string, any> = {};
-      for (const name of await allNames()) {
-        const d = await deepStatus(name);
-        agents[name] = {
+      for (const home of targets) {
+        const d = await deepStatus(home);
+        agents[home.name] = {
           ok: d.ok !== false,
           last: d.last ? `${clock(d.last.at)} ${d.last.state}` : "没跑过",
           in_flight: (d.in_flight ?? []).length,
@@ -336,28 +291,23 @@ export async function apply(ctx: Context) {
     async (_req: any, res: any) => {
       try {
       const esc = (s: string) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
-      let folders: string[] = [];
-      try {
-        folders = (await readdir(SUB, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name);
-      } catch {
-        /* 没有 sub 就只剩空表 */
-      }
-      folders.sort((a, b) => {
-        const ia = ORDER.indexOf(a), ib = ORDER.indexOf(b);
-        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
-      });
       const kids: Kid[] = [];
-      const broken: string[] = [];
-      for (const f of folders) {
-        const k = await readChild(join(SUB, f), f, "agents/" + f);
-        if (k) kids.push(k);
-        else broken.push(f);
-      }
-      // 独立安装的无头也列进来：点「打开」走它自己的页，不经过这里。
-      for (const f of await externalNames()) {
-        if (kids.some((k) => k.open === f)) continue;
-        const k = await readChild(join(PLUGS, f), f, f);
-        if (k) kids.push(k);
+      const broken: Problem[] = [];
+      for (const home of await installations(parent)) {
+        if ("error" in home) {
+          broken.push(home);
+          continue;
+        }
+        const { name, id, dir, manifest } = home;
+        kids.push({
+          dir: name,
+          open: id,
+          name: manifest.name || name,
+          version: manifest.version || "",
+          description: manifest.description || "",
+          last: await latestRun(dir),
+          quota: await quotaOf(dir, name),
+        });
       }
       const card = (k: Kid) => {
         const m = META[k.dir] ?? { icon: k.dir.slice(0, 1).toUpperCase(), color: "#7a7f8d", tools: "" };
@@ -431,18 +381,22 @@ export async function apply(ctx: Context) {
 <div class="panel">
 <div class="panel-header">
   <strong>无头代理</strong>
-  <span class="hint" style="margin-left:8px">${kids.length} 个子插件${broken.length ? ` · ${broken.length} 个半个装` : ""}</span>
+  <span class="hint" style="margin-left:8px">${kids.length} 个子插件${broken.length ? ` · ${broken.length} 个安装异常` : ""}</span>
   <span id="msg"></span>
   <button class="btn small" id="refresh" type="button">刷新</button>
 </div>
 <div class="panel-body">
 <fieldset><legend>子插件</legend>
   <p class="hint">每个无头是一个子插件，各自有页面（运行 / 设置 / 接入说明）和「最近几次」。点「打开」进它自己的页。</p>
-  <div class="kids">${kids.length ? kids.map(card).join("") : '<p class="hint">还没接上任何无头。</p>'}${broken.map((b) => `<div class="kid"><div class="kid-ico" style="background:#c0392b">!</div><div class="kid-main"><div class="kid-head"><b>${esc(b)}</b><span class="kid-state st-fail">半个装</span></div><p class="kid-desc">目录在，但缺 plugin.yaml（没装上或装坏了）。删掉这个目录，或用正确的包重装一次。</p></div></div>`).join("")}</div>
+  <div class="kids">
+    ${!kids.length && !broken.length ? '<p class="hint">还没接上任何无头。</p>' : kids.map(card).join("")}
+    ${broken.map((b) => `<div class="kid"><div class="kid-ico" style="background:#c0392b">!</div><div class="kid-main"><div class="kid-head"><b>${esc(b.name)}</b><span class="kid-state st-fail">${esc(b.label)}</span></div><p class="kid-desc">${esc(b.error.replace(b.label + "：", ""))}</p></div></div>`).join("")}
+  </div>
 </fieldset>
 <fieldset><legend>怎么用</legend>
+  <p class="howto">安装报错找不到 <code>shared/platform.ts</code> 时，请核对安装位置。例如 OpenCode 应装在 <code>plugins/agents/sub/opencode</code>，装到 <code>plugins/opencode</code> 会找错共享文件。</p>
   <p class="howto">派活：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code> / <code>opencode_run</code> / <code>marvis_run</code> / <code>antigravity_run</code> / <code>workbuddy_run</code>（同步等结果）。查状态只有一条 <code>agents_status</code>：不给 agent 看各家摘要，给 agent 看那一家详细。台账标验收用 <code>agents_ack</code>。</p>
-  <p class="howto">每家可以单独发包：包内 <code>id</code> 写 <code>agents/&lt;名字&gt;</code>，装上就落在 <code>plugins/agents/sub/&lt;名字&gt;</code>，本页自动多出它那一张卡；没装的那家不出现，也不报错。父包只带 dsh、marvis。新接一家：照 <code>sub/codex</code> 的形状建（<code>plugin.yaml</code> + <code>index.ts</code> + <code>agents-adapter.ts</code> + <code>README.md</code>），<code>depends</code> 写上 <code>agents</code>，并把它加进本插件 <code>plugin.yaml</code> 的 <code>sub:</code> 列表。升级完要 reload 本插件，否则版本号还是旧的。</p>
+  <p class="howto">每家可以单独发包：安装记录的完整 ID 写 <code>agents/&lt;名字&gt;</code>，子包 <code>plugin.yaml</code> 的 <code>id</code> 只写目录名，装上就落在 <code>plugins/agents/sub/&lt;名字&gt;</code>，本页自动多出它那一张卡；没装的那家不出现，也不报错。父包只带 dsh、marvis。新接一家：照 <code>sub/codex</code> 的形状建（<code>plugin.yaml</code> + <code>index.ts</code> + <code>agents-adapter.ts</code> + <code>README.md</code>），<code>depends</code> 写上 <code>agents</code>，并把它加进本插件 <code>plugin.yaml</code> 的 <code>sub:</code> 列表。升级完要 reload 本插件，否则版本号还是旧的。</p>
 </fieldset>
 </div>
 </div>
@@ -452,7 +406,7 @@ document.querySelectorAll("[data-open]").forEach(function(b){
   b.onclick=function(){
     var name=b.getAttribute("data-open");
     try{ top.location.hash="plugin:"+encodeURIComponent(name); }
-    catch(e){ location.href="/plugins/agents/"+name+"/"; }
+    catch(e){ location.href="/plugins/"+name+"/"; }
   };
 });
 </script></body></html>`);

@@ -11,14 +11,21 @@
 
 装之前确认 `web`、`tools` 这两个插件已经启用 —— 本插件的页面和工具都挂在它们上面。宿主版本要求见下面「兼容范围」。
 
-装完是「一个父插件 + 六个子插件」。父插件只负责分组和总览；六个子插件各自独立启停，路径、超时、沙箱这些都在自己那一页。不用的那几家停掉就行，互不影响。
+从 0.7.0 起，先装父包 `agents`，里面带 DSH 和 Marvis。Codex、OpenCode、Antigravity 和 WorkBuddy 各自单独发包，按需安装。六家各自独立启停，路径、超时、沙箱都在各自的页面里设置。
+
+### 装完没有入口时
+
+- 先查父插件。单独发包的四家依赖父插件从 0.7.0 起提供的 `agents` 服务。父包缺失时，宿主冷启动可能不会列出子目录。看到 `blocked`、`父插件未启用：agents` 或 `等待依赖：agents` 时，先确认父包已安装、版本至少为 0.7.0 且已启用。旧版总览仍可能显示“打开”，请以宿主的实际状态为准。
+- 再查安装位置。以 OpenCode 为例，安装记录的完整 ID 是 `agents/opencode`，落点是 `plugins/agents/sub/opencode/`，该目录里的 `plugin.yaml` 写 `id: opencode`。若安装记录也只写短名，宿主会尝试装到 `plugins/opencode/`，可能因找不到 `shared/platform.ts` 而回滚。
+- 总览或 `agents_status` 提示“半个装”或缺文件时，保留该家 `data/`，用完整子包补装。缺 `agents-adapter.ts` 时，子插件可能仍在运行，但父插件无法查询它的状态。批量 `agents_ack` 会跳过安装异常的目录并返回 `skipped`。
 
 ## 兼容范围
 
 - 宿主：`>=0.1.40 <0.2.0`（实测 0.1.40）
 - 平台：Windows / Linux / macOS（实测 win32-x64）
 - 必需插件：`web`、`tools`
-- 随包安装的子插件：`agents/codex`、`agents/dsh`、`agents/marvis`、`agents/antigravity`、`agents/workbuddy`、`agents/opencode`
+- 随包安装的子插件：`agents/dsh`、`agents/marvis`
+- 单独安装的子插件：`agents/codex`、`agents/antigravity`、`agents/workbuddy`、`agents/opencode`
 - 许可：AGPL-3.0-only，另见 `LICENSE-ADDITIONAL`
 
 ## 闲置休眠
@@ -31,7 +38,7 @@
 
 不想看后面那一堆细节，照着这四步就能派出第一句话：
 
-1. **装插件**：插件管理里找到「无头代理」，装上。装完会看到它和六个子插件。
+1. **装插件**：插件管理里先装「无头代理」，再按需装单独发布的子包。总览只列出已发现的目录。
 2. **确认那款软件本机已经装好**（见下表）。插件不下载、不更新它们，只负责找、起、收、读结果。
 3. **打开子插件页 → 「运行」页签 → 写一句话 → 发送**。回答在下面，「最近几次」能翻旧账、也能接着那条聊。
 4. **要它改文件，得多设两处**：设置页把 `sandbox` 改成 `workspace-write`（默认只读，改不动），「基础目录」换成干净的空目录（别指到有 `AGENTS.md` 的仓库，见「坑」第 3 条）。
@@ -98,7 +105,7 @@
 这套插件不为每一种无头写死。`sub/` 下面每个子插件都是独立的小插件，谁都可以照 `sub/codex` 的形状再写一个挂上来——说一句 prompt 进去、一段回答出来，不管背后是 CLI、HTTP 还是别的协议。有新玩法就加，不用等我们。
 
 1. 在 `sub/` 下新建一个目录，目录名就是子插件 id（比如 `sub/gemini`）。
-2. 照 `sub/codex` 抄三样：`plugin.yaml`（`id` 跟目录名一致、`name`、`version`、`depends: [web, tools]`）；`index.ts`（运行 / 设置 / 接入说明三页签 + `xxx_status`、`xxx_run` 两个工具；跑的时候往 `data/live/` 写一条临时登记，状态记录里才看得到「谁在处理」）；`README.md`（会渲染成「接入说明」页签，也能一键复制贴给对应 agent 对齐）。
+2. 照 `sub/codex` 准备四个文件。`plugin.yaml` 写目录短名、名称、版本、描述及 `depends: [web, tools, agents]`。`index.ts` 注册页面和派活工具，`agents-adapter.ts` 导出供父插件查询的 `status()`，`README.md` 用于“接入说明”页签。
 3. 把目录名加到父插件 `plugin.yaml` 的 `sub:` 列表里，reload 一下。总览页会自动多出那张卡（色块、版本、最近一次、打开按钮）。
 4. 色块颜色和工具名写在父插件 `index.ts` 的 `META` 里，不写就用灰色兜底。
 
