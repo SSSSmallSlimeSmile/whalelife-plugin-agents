@@ -241,6 +241,17 @@ async function deepStatus(name: string): Promise<any> {
   }
 }
 
+/** 叫不出名的原因：压根没有，还是目录在、缺关键文件（半装 / 没适配）。 */
+async function whyNot(name: string): Promise<string> {
+  const key = String(name ?? "").trim().toLowerCase();
+  const list = (await allNames()).join(" / ");
+  const inner = join(SUB, key);
+  if (await exists(inner)) return `目录在，但缺 plugin.yaml：${inner}（没装上或装坏了）；可选：${list}`;
+  const ext = join(PLUGS, key);
+  if (await exists(ext)) return `目录在，但缺 ${EXT_FILE}：${ext}（这一家还没适配父插件）；可选：${list}`;
+  return `不认识 ${name}；可选：${list}`;
+}
+
 export async function apply(ctx: Context) {
 
   // 拆库之后，独立安装的那几家（比如 plugins/opencode）用 depends: [agents] 表示
@@ -267,7 +278,7 @@ export async function apply(ctx: Context) {
       const who = String(args?.agent ?? "").trim().toLowerCase();
       const id = String(args?.id ?? "").trim();
       if (who && !(await homeOf(who))) {
-        return JSON.stringify({ ok: false, error: `不认识 ${who}；可选：${(await allNames()).join(" / ")}` });
+        return JSON.stringify({ ok: false, error: await whyNot(who) });
       }
       const targets = who ? [who] : await allNames();
       const acked: Record<string, string[]> = {};
@@ -303,7 +314,7 @@ export async function apply(ctx: Context) {
     run: async (args: any) => {
       const who = String(args?.agent ?? "").trim().toLowerCase();
       if (who && !(await homeOf(who))) {
-        return JSON.stringify({ ok: false, error: `不认识 ${who}；可选：${(await allNames()).join(" / ")}` });
+        return JSON.stringify({ ok: false, error: await whyNot(who) });
       }
       if (who) return JSON.stringify({ ok: true, agent: who, ...(await deepStatus(who)) });
       const agents: Record<string, any> = {};
@@ -336,9 +347,11 @@ export async function apply(ctx: Context) {
         return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
       });
       const kids: Kid[] = [];
+      const broken: string[] = [];
       for (const f of folders) {
         const k = await readChild(join(SUB, f), f, "agents/" + f);
         if (k) kids.push(k);
+        else broken.push(f);
       }
       // 独立安装的无头也列进来：点「打开」走它自己的页，不经过这里。
       for (const f of await externalNames()) {
@@ -418,14 +431,14 @@ export async function apply(ctx: Context) {
 <div class="panel">
 <div class="panel-header">
   <strong>无头代理</strong>
-  <span class="hint" style="margin-left:8px">${kids.length} 个子插件</span>
+  <span class="hint" style="margin-left:8px">${kids.length} 个子插件${broken.length ? ` · ${broken.length} 个半个装` : ""}</span>
   <span id="msg"></span>
   <button class="btn small" id="refresh" type="button">刷新</button>
 </div>
 <div class="panel-body">
 <fieldset><legend>子插件</legend>
   <p class="hint">每个无头是一个子插件，各自有页面（运行 / 设置 / 接入说明）和「最近几次」。点「打开」进它自己的页。</p>
-  <div class="kids">${kids.length ? kids.map(card).join("") : '<p class="hint">还没接上任何无头。</p>'}</div>
+  <div class="kids">${kids.length ? kids.map(card).join("") : '<p class="hint">还没接上任何无头。</p>'}${broken.map((b) => `<div class="kid"><div class="kid-ico" style="background:#c0392b">!</div><div class="kid-main"><div class="kid-head"><b>${esc(b)}</b><span class="kid-state st-fail">半个装</span></div><p class="kid-desc">目录在，但缺 plugin.yaml（没装上或装坏了）。删掉这个目录，或用正确的包重装一次。</p></div></div>`).join("")}</div>
 </fieldset>
 <fieldset><legend>怎么用</legend>
   <p class="howto">派活：<code>codex_run</code>（后台起，跑完通知）、<code>dsh_run</code> / <code>opencode_run</code> / <code>marvis_run</code> / <code>antigravity_run</code> / <code>workbuddy_run</code>（同步等结果）。查状态只有一条 <code>agents_status</code>：不给 agent 看各家摘要，给 agent 看那一家详细。台账标验收用 <code>agents_ack</code>。</p>
