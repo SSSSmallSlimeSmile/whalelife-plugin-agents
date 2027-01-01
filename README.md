@@ -1,4 +1,4 @@
-# 无头代理（agents）
+# <img src="./kan.png" width="64" height="64" align="middle" alt="勘"> 无头代理（agents）
 
 在「插件管理 → 无头代理」选择子插件。父插件只负责分组。各子插件独立启停，设置保存到各自的 `sub/<名称>/data/config.json`。
 
